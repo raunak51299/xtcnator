@@ -438,6 +438,15 @@ void xtc_book_set_typography(XtcBook* book, const char* font_face, int font_size
         registerFontsInDir(b->font_dir);
     }
     CRPropRef props = LVCreatePropsContainer();
+    // Per-glyph fallback faces for glyphs missing from the resolved
+    // primary font (e.g. U+2212 MINUS SIGN in fonts like Lucida Sans,
+    // which otherwise render as '?'). crengine's built-in default list
+    // names fonts that mostly don't exist on Windows; the bundled faces
+    // below are registered from the app font dir (just above) and all
+    // contain U+2212. SetFallbackFontFaces keeps only faces found in
+    // the cache and is a no-op when the list is unchanged.
+    props->setString(PROP_FALLBACK_FONT_FACES,
+                     "Open Sans; Noto Sans; Literata; Source Serif 4; Noto Serif");
     if (font_face && font_face[0]) {
         props->setString(PROP_FONT_FACE, font_face);
     } else if (font_face) {

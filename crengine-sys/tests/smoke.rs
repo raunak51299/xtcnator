@@ -50,6 +50,46 @@ fn reads_metadata_and_toc() {
     }
 }
 
+fn render_first_page(fixture_name: &str) -> Vec<u8> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let epub = root.join("tests/fixtures").join(fixture_name);
+    let fonts = root.join("assets/fonts");
+    unsafe {
+        let epub_c = std::ffi::CString::new(epub.to_str().unwrap()).unwrap();
+        let fonts_c = std::ffi::CString::new(fonts.to_str().unwrap()).unwrap();
+        let empty = std::ffi::CString::new("").unwrap();
+        let book = xtc_book_open(epub_c.as_ptr(), fonts_c.as_ptr(), empty.as_ptr());
+        assert!(!book.is_null(), "open {fixture_name}");
+        xtc_book_set_screen(book, 480, 800, 220);
+        xtc_book_set_typography(
+            book, empty.as_ptr(), 36, 120, 20, 20, 20, 20, -1, empty.as_ptr(), 0, 400, 100, 1,
+        );
+        assert_eq!(xtc_book_paginate(book), 0, "paginate {fixture_name}");
+        let mut w = 0;
+        let mut h = 0;
+        let buf = xtc_book_render_page(book, 0, &mut w, &mut h);
+        assert!(!buf.is_null(), "render {fixture_name}");
+        let page = std::slice::from_raw_parts(buf, (w * h) as usize).to_vec();
+        xtc_book_close(book);
+        page
+    }
+}
+
+/// The fixture chapters pin `font-family: "Lucida Sans", serif`; Lucida
+/// Sans has no U+2212 MINUS SIGN glyph, so the minus in `minus.epub` can
+/// only come from crengine's per-glyph fallback font. If fallback does
+/// not supply it, the page renders identically to `question-minus.epub`
+/// (same text with a literal '?').
+#[test]
+fn minus_sign_uses_fallback_font() {
+    let minus = render_first_page("minus.epub");
+    let question = render_first_page("question-minus.epub");
+    assert!(
+        minus != question,
+        "U+2212 rendered identically to '?': fallback font did not supply the minus glyph"
+    );
+}
+
 #[test]
 fn bad_path_returns_null() {
     unsafe {
