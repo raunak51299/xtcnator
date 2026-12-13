@@ -90,6 +90,44 @@ fn minus_sign_uses_fallback_font() {
     );
 }
 
+/// `mini-cover.epub` has a cover image (generated cover = file page
+/// 0) followed by a title page and Chapter 1, whose heading renders
+/// on file page 1. crengine's TOC page numbers already count the
+/// cover page in the paginated page list, so the wrapper must report
+/// 1 without adding a further cover offset (doing so made every
+/// chapter land one page late on device).
+#[test]
+fn toc_start_pages_are_cover_inclusive_file_indices() {
+    let epub = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/mini-cover.epub");
+    unsafe {
+        let path = std::ffi::CString::new(epub.to_str().unwrap()).unwrap();
+        let empty = std::ffi::CString::new("").unwrap();
+        let book = xtc_book_open(path.as_ptr(), empty.as_ptr(), empty.as_ptr());
+        assert!(!book.is_null(), "open mini-cover.epub");
+        xtc_book_set_screen(book, 480, 800, 220);
+        assert_eq!(xtc_book_paginate(book), 0, "paginate mini-cover.epub");
+        let mut starts = [0i32; 4];
+        let mut depths = [0u8; 4];
+        let mut titles = vec![0u8; 4 * 256];
+        let n = xtc_book_toc(
+            book,
+            titles.as_mut_ptr() as *mut i8,
+            256,
+            starts.as_mut_ptr(),
+            depths.as_mut_ptr(),
+            4,
+        );
+        xtc_book_close(book);
+        assert_eq!(n, 1, "expected one TOC entry, got {n}");
+        let title = std::ffi::CStr::from_ptr(titles.as_ptr() as *const i8).to_str().unwrap();
+        assert_eq!(title, "Chapter 1");
+        assert_eq!(
+            starts[0], 1,
+            "Chapter 1 heading is on file page 1 (cover is page 0); wrapper must not add a cover offset"
+        );
+    }
+}
+
 #[test]
 fn bad_path_returns_null() {
     unsafe {

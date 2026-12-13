@@ -286,7 +286,7 @@ struct ImageRectCollector : public ldomNodeCallback {
 // would overflow the stack. Normal books nest a handful of levels.
 constexpr int kMaxTocDepth = 64;
 
-void collectToc(LVTocItem* item, bool show_cover,
+void collectToc(LVTocItem* item,
                 std::vector<std::tuple<std::string, int, int>>& out,
                 size_t capacity, int recursion_depth = 0) {
     if (!item || capacity == 0 || out.size() >= capacity ||
@@ -295,7 +295,13 @@ void collectToc(LVTocItem* item, bool show_cover,
     }
     if (item->getLevel() > 0) {
         std::string name = UnicodeToUtf8(item->getName()).c_str();
-        int page = item->getPage() + (show_cover ? 1 : 0);
+        // getPage() is already the 0-based index into the paginated
+        // page list, generated cover page included (the cover is
+        // page 0 in the rendered list). Do NOT add a cover offset:
+        // doing so double-counted the cover and stored every chapter
+        // one page late (firmware treats the stored value as 1-based;
+        // the worker adds the +1 conversion there).
+        int page = item->getPage();
         // getLevel: 0 == root (skipped above), 1 == top level, so the
         // UI depth is level - 1 (top-level entries indent by 0).
         int depth = item->getLevel() - 1;
@@ -308,8 +314,7 @@ void collectToc(LVTocItem* item, bool show_cover,
         if (out.size() >= capacity || recursion_depth >= kMaxTocDepth) {
             break;
         }
-        collectToc(item->getChild(i), show_cover, out, capacity,
-                   recursion_depth + 1);
+        collectToc(item->getChild(i), out, capacity, recursion_depth + 1);
     }
 }
 
@@ -830,7 +835,7 @@ int xtc_book_toc(XtcBook* book, char* titles, int title_stride, int* start_pages
     }
     b->view->updatePageNumbers(toc);
     std::vector<std::tuple<std::string, int, int>> entries;
-    collectToc(toc, b->view->getShowCover(), entries, (size_t)capacity);
+    collectToc(toc, entries, (size_t)capacity);
     int n = (int)std::min(entries.size(), (size_t)capacity);
     for (int i = 0; i < n; i++) {
         const std::string& name = std::get<0>(entries[(size_t)i]);
