@@ -25,6 +25,17 @@ pub fn sanitize_filename(title: &str) -> String {
     }
 }
 
+/// File stem of the source EPUB — the original file name without
+/// its extension — lossy-decoded; empty when the path has no stem.
+/// Exported books keep this name (extension replaced) instead of
+/// the metadata title, so e.g. `Book (Author) (Z-Library).epub`
+/// exports as `Book (Author) (Z-Library).xtc`.
+pub fn source_stem(path: &Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 /// Default export path for `title` at `quality` (the COMPLETED
 /// snapshot's quality, not the current panel selection) and the
 /// export-time compression choice. Extension: `xtc` (1-bit),
@@ -184,6 +195,17 @@ mod tests {
             export_path_for("", Quality::OneBit, false),
             PathBuf::from("book.xtc")
         );
+    }
+
+    #[test]
+    fn source_stem_preserves_original_name() {
+        assert_eq!(
+            source_stem(Path::new("The Martian (Andy Weir) (Z-Library).epub")),
+            "The Martian (Andy Weir) (Z-Library)"
+        );
+        assert_eq!(source_stem(Path::new("a.b.c.epub")), "a.b.c");
+        assert_eq!(source_stem(Path::new("noext")), "noext");
+        assert_eq!(source_stem(Path::new("")), "");
     }
 
     #[test]

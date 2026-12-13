@@ -553,6 +553,9 @@ struct CompletedBook {
     quality: Quality,
     metadata: BookMetadata,
     toc: Vec<TocChapter>,
+    /// Original EPUB file stem; exported file names keep it (only
+    /// the extension changes). Empty when unknown (title fallback).
+    source_stem: String,
 }
 
 impl State {
@@ -627,10 +630,16 @@ fn worker_main(
                 let (run_id, settings) = newest;
                 state.settings = settings;
                 if state.engine.is_some() {
+                    let stem = state
+                        .current_path
+                        .as_deref()
+                        .map(crate::export::source_stem)
+                        .unwrap_or_default();
                     run_conversion(
                         &mut state.engine,
                         &mut state.completed,
                         &state.settings,
+                        &stem,
                         &ev_tx,
                         &cancel,
                         run_id,
@@ -727,6 +736,7 @@ fn handle_open(
         &mut state.engine,
         &mut state.completed,
         &state.settings,
+        &crate::export::source_stem(path),
         ev_tx,
         cancel,
         run_id,
@@ -760,6 +770,7 @@ fn run_conversion(
     engine: &mut Option<Engine>,
     completed: &mut Option<CompletedBook>,
     settings: &ConvertSettings,
+    source_stem: &str,
     ev_tx: &mpsc::Sender<Event>,
     cancel: &Mutex<CancelState>,
     run_id: u64,
@@ -1012,6 +1023,7 @@ fn run_conversion(
         quality: settings.quality,
         metadata: meta,
         toc: chapters,
+        source_stem: source_stem.to_string(),
     });
     if !quiet {
         emit(ev_tx, Event::Done);
@@ -1328,6 +1340,7 @@ fn do_export_all(
             &mut engine_slot,
             &mut state.completed,
             &snapshot,
+            &crate::export::source_stem(file),
             ev_tx,
             cancel,
             run_id,
@@ -1366,7 +1379,11 @@ fn do_export_all(
                         Quality::TwoBit => "xtch",
                     }
                 };
-                let base = crate::export::sanitize_filename(&completed.metadata.title);
+                let base = crate::export::sanitize_filename(if completed.source_stem.is_empty() {
+                    &completed.metadata.title
+                } else {
+                    &completed.source_stem
+                });
                 let mut entry_name = format!("{base}.{ext}");
                 let mut n = 2usize;
                 while !used_names.insert(entry_name.clone()) {
@@ -2563,9 +2580,11 @@ mod tests {
             "batch conversion must be quiet: {events:?}"
         );
         let names = zip_entry_names_and_xtc_ok(&zip_path);
-        assert_eq!(names.len(), 2, "zip must hold both books: {names:?}");
-        assert_ne!(names[0], names[1], "duplicate titles must be disambiguated: {names:?}");
-        assert!(names[1].contains(" (2)"), "second entry gets (2) suffix: {names:?}");
+        assert_eq!(
+            names,
+            vec!["a.xtc".to_string(), "b.xtc".to_string()],
+            "zip entries keep the original EPUB file names: {names:?}"
+        );
     }
 
     #[test]

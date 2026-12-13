@@ -951,9 +951,16 @@ impl App {
         // quality, which may belong to a debounce-pending or
         // cancelled rerun and would mislabel the file. No completed
         // snapshot means no export at all.
-        let title = nonempty(self.title_buffer.clone())
-            .or_else(|| self.metadata.as_ref().map(|m| m.title.clone()))
+        let source_stem = self
+            .current_file
+            .and_then(|i| self.loaded_files.get(i))
+            .map(|p| crate::export::source_stem(p))
             .unwrap_or_default();
+        let title = export_name_title(
+            &source_stem,
+            &self.title_buffer,
+            self.metadata.as_ref().map(|m| m.title.as_str()),
+        );
         let Some(default_path) =
             export_default_path(&title, self.completed_quality, self.compress)
         else {
@@ -2174,6 +2181,24 @@ fn quality_of_first_page(bytes: &[u8]) -> Option<Quality> {
     }
 }
 
+/// Title text for the export dialog's default file name: the opened
+/// EPUB's original file stem wins (exported name = original name with
+/// the extension replaced), then the typed title override, then the
+/// book's metadata title.
+fn export_name_title(
+    source_stem: &str,
+    title_buffer: &str,
+    metadata_title: Option<&str>,
+) -> String {
+    if !source_stem.is_empty() {
+        return source_stem.to_string();
+    }
+    if let Some(title) = nonempty(title_buffer.to_string()) {
+        return title;
+    }
+    metadata_title.unwrap_or_default().to_string()
+}
+
 /// Default export path from the COMPLETED snapshot's quality plus
 /// the export-time compress choice. `None` when no run has completed
 /// (nothing exportable, so no filename may be offered).
@@ -2382,6 +2407,19 @@ mod tests {
             Some(PathBuf::from("T.xtcz"))
         );
         assert_eq!(export_default_path("T", None, false), None);
+    }
+
+    #[test]
+    fn export_name_prefers_original_file_stem() {
+        // Original EPUB file name wins (brackets/author preserved);
+        // the typed title override is next, then metadata title.
+        assert_eq!(
+            export_name_title("The Martian (Andy Weir) (Z-Library)", "Typed Title", Some("The Martian: A Novel")),
+            "The Martian (Andy Weir) (Z-Library)"
+        );
+        assert_eq!(export_name_title("", "Typed Title", Some("Meta Title")), "Typed Title");
+        assert_eq!(export_name_title("", "", Some("Meta Title")), "Meta Title");
+        assert_eq!(export_name_title("", "", None), "");
     }
 
     #[test]
