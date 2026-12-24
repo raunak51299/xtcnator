@@ -14,7 +14,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = 1
-        versionName = "1.0"
+        versionName = "0.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -40,6 +40,16 @@ android {
     }
     buildFeatures {
         compose = true
+    }
+    // Per-architecture APKs for releases (no universal APK): phones
+    // pick exactly one; sizes drop from ~32MB universal to ~10-17MB.
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+            isUniversalApk = false
+        }
     }
     packaging {
         resources {
