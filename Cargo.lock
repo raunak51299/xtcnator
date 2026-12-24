@@ -877,6 +877,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
+name = "datamatrix"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1a8c379011e820125c0106245edc8cbe6f7fcc14dc33eebbe7daf762ecf7e08"
+dependencies = [
+ "arrayvec",
+ "flagset",
+]
+
+[[package]]
 name = "deflate64"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1238,6 +1248,12 @@ name = "find-msvc-tools"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
+
+[[package]]
+name = "flagset"
+version = "0.4.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
 
 [[package]]
 name = "flate2"
@@ -4431,7 +4447,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
-name = "xtc-converter"
+name = "xtc-core"
+version = "0.1.0"
+dependencies = [
+ "datamatrix",
+ "lz4_flex",
+]
+
+[[package]]
+name = "xtcnator"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -4446,13 +4470,6 @@ dependencies = [
  "ttf-parser 0.15.2",
  "xtc-core",
  "zip",
-]
-
-[[package]]
-name = "xtc-core"
-version = "0.1.0"
-dependencies = [
- "lz4_flex",
 ]
 
 [[package]]

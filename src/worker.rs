@@ -40,12 +40,17 @@
 //! emits nothing.
 
 use crate::assets::Assets;
-use crate::engine::{BookMetadata, Device, Engine, Rect, TocEntry, Typography};
-use std::collections::VecDeque;
+use crate::companion::{CompanionImageRecord, EpubCatalog};
+use crate::engine::{BookMetadata, Device, Engine, ImageRectInfo, Rect, TocEntry, Typography};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+use xtc_core::companion::{
+    badge_size, card_label_lines, compact_height, payload as companion_payload, stamp_compact,
+    stamp_overlay, CompanionMode, CompanionSettings, CompactStyle, GrayRect, MINIMAL_CARD_PAD,
+};
 use xtc_core::container::{self, PageFormat};
 
 /// Encoded pages from one conversion run.
@@ -99,6 +104,8 @@ pub struct ConvertSettings {
     /// at the bottom with the book line, chapter marks and page
     /// texts (see `progress::ProgressSettings::default`).
     pub progress: crate::progress::ProgressSettings,
+    /// Companion Image Code settings (default Off = unchanged behavior).
+    pub companion: CompanionSettings,
 }
 
 impl Default for ConvertSettings {
@@ -120,6 +127,7 @@ impl Default for ConvertSettings {
             title_override: None,
             author_override: None,
             progress: crate::progress::ProgressSettings::default(),
+            companion: CompanionSettings::default(),
         }
     }
 }
@@ -544,6 +552,67 @@ struct State {
     /// Path of the book `engine` currently holds (for restoring
     /// the previewed book after a quiet batch conversion).
     current_path: Option<PathBuf>,
+    /// Catalog cache keyed by (source, keep-cover/min-size) so repeated
+    /// Applies don't rescan the EPUB; the value is None after a failed
+    /// scan (companion silently off for that book/settings combo).
+    catalog_cache: Option<(CatalogKey, Option<EpubCatalog>)>,
+    /// Prepared (placeholder-rewritten) EPUB for CodeOnlyCompact, kept
+    /// alive while the engine may be opened on it.
+    prepared: Option<crate::companion::PreparedEpub>,
+    prepared_key: Option<PreparedKey>,
+    /// Prepared builds that already failed for this key (don't retry on
+    /// every Apply; fall back to the original EPUB).
+    prepared_failed_key: Option<PreparedKey>,
+    /// Exact path the live engine was opened on (original or temp
+    /// prepared path), used to detect source switches.
+    engine_open_path: Option<PathBuf>,
+    engine_on_prepared: bool,
+}
+
+/// (len, mtime) of a source file for cache keys: an EPUB edited in
+/// place under the same path must not reuse a stale catalog/prepared.
+fn source_fingerprint(path: &Path) -> (u64, Option<SystemTime>) {
+    match std::fs::metadata(path) {
+        Ok(m) => (m.len(), m.modified().ok()),
+        Err(_) => (0, None),
+    }
+}
+
+/// Cache key for [`State::catalog_cache`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CatalogKey {
+    source: PathBuf,
+    source_len: u64,
+    source_modified: Option<SystemTime>,
+    keep_cover: bool,
+    min_width: u16,
+    min_height: u16,
+}
+
+/// Cache key for the prepared CodeOnlyCompact EPUB (placeholder size
+/// depends on style + module scale + device DPI, hence all in the key).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreparedKey {
+    source: PathBuf,
+    source_len: u64,
+    source_modified: Option<SystemTime>,
+    keep_cover: bool,
+    min_width: u16,
+    min_height: u16,
+    compact_style: CompactStyle,
+    module_scale: u8,
+    dpi: u16,
+}
+
+/// Per-run companion context: the catalog for the run's source EPUB.
+#[derive(Debug, Clone)]
+struct CompanionCtx {
+    catalog: EpubCatalog,
+    /// True when the engine was actually opened on the prepared
+    /// (placeholder-rewritten) EPUB. False on the prepared-build
+    /// fallback path, where CodeOnlyCompact must degrade to overlay
+    /// stamping instead of blanking full-size images.
+    prepared: bool,
 }
 
 /// A finished conversion, kept for export.
@@ -556,6 +625,16 @@ struct CompletedBook {
     /// Original EPUB file stem; exported file names keep it (only
     /// the extension changes). Empty when unknown (title fallback).
     source_stem: String,
+    /// Original EPUB path (sidecar image bytes are re-read from it at
+    /// export time; the stamped pages/record ids describe this file).
+    source_path: PathBuf,
+    /// Companion records from this run, sorted by image id (empty in
+    /// Off mode or when no qualifying image was stamped).
+    companion_records: Vec<CompanionImageRecord>,
+    /// 6-digit companion book id for the manifest ("" when unused).
+    companion_book_id: String,
+    /// Companion mode this snapshot was converted with.
+    companion_mode: CompanionMode,
 }
 
 impl State {
@@ -566,13 +645,191 @@ impl State {
             settings: ConvertSettings::default(),
             completed: None,
             current_path: None,
+            catalog_cache: None,
+            prepared: None,
+            prepared_key: None,
+            prepared_failed_key: None,
+            engine_open_path: None,
+            engine_on_prepared: false,
         }
     }
 
     fn clear_book(&mut self) {
+        // Engine drops first: it may hold the prepared temp open.
         self.engine = None;
         self.completed = None;
         self.current_path = None;
+        self.catalog_cache = None;
+        self.prepared = None;
+        self.prepared_key = None;
+        self.prepared_failed_key = None;
+        self.engine_open_path = None;
+        self.engine_on_prepared = false;
+    }
+
+    /// Catalog for `source` under `settings`, cached by (source,
+    /// keep-cover, min sizes). None when scanning failed (logged) —
+    /// companion then simply stamps nothing for this run.
+    fn catalog_for(
+        &mut self,
+        source: &Path,
+        settings: &CompanionSettings,
+    ) -> Option<EpubCatalog> {
+        if !settings.mode.is_enabled() {
+            return None;
+        }
+        let (source_len, source_modified) = source_fingerprint(source);
+        let key = CatalogKey {
+            source: source.to_path_buf(),
+            source_len,
+            source_modified,
+            keep_cover: settings.keep_cover,
+            min_width: settings.min_width,
+            min_height: settings.min_height,
+        };
+        if let Some((k, cat)) = &self.catalog_cache {
+            if *k == key {
+                return cat.clone();
+            }
+        }
+        let cat = match crate::companion::scan_epub(source, settings) {
+            Ok(c) => {
+                if c.images.is_empty() {
+                    // Still cache (Some with no images): rescanning on
+                    // every Apply would be wasted work.
+                    Some(c)
+                } else {
+                    Some(c)
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: companion catalog scan failed for {}: {e:#}",
+                    source.display()
+                );
+                None
+            }
+        };
+        self.catalog_cache = Some((key, cat.clone()));
+        cat
+    }
+
+    /// Make sure the live engine is opened on the right source for
+    /// `settings`: the original EPUB normally, or the prepared
+    /// placeholder EPUB in CodeOnlyCompact mode. No-op when the engine
+    /// already sits on the desired path. On failure the existing engine
+    /// (if any) is kept and the run proceeds with it (logged); only a
+    /// failure with no engine at all is an Err.
+    fn ensure_engine_source(&mut self, settings: &ConvertSettings) -> Result<(), String> {
+        let Some(source) = self.current_path.clone() else {
+            return Err("no book open".to_string());
+        };
+        let companion = settings.companion;
+        let want_prepared = companion.mode == CompanionMode::CodeOnlyCompact;
+        let mut desired_path = source.clone();
+        let mut desired_prepared = false;
+        let mut desired_key: Option<PreparedKey> = None;
+        if want_prepared {
+            let (source_len, source_modified) = source_fingerprint(&source);
+            let eff_dpi = effective_device(settings.device, settings.orientation).dpi;
+            let key = PreparedKey {
+                source: source.clone(),
+                source_len,
+                source_modified,
+                keep_cover: companion.keep_cover,
+                min_width: companion.min_width,
+                min_height: companion.min_height,
+                compact_style: companion.compact_style,
+                module_scale: companion.scale(),
+                dpi: eff_dpi,
+            };
+            desired_key = Some(key.clone());
+            if self.prepared_key.as_ref() == Some(&key) {
+                if let Some(prep) = &self.prepared {
+                    desired_path = prep.path().to_path_buf();
+                    desired_prepared = true;
+                }
+            }
+            if !desired_prepared && self.prepared_failed_key.as_ref() != Some(&key) {
+                match self.catalog_for(&source, &companion) {
+                    Some(catalog) if !catalog.images.is_empty() => {
+                        match crate::companion::prepare_compact_epub(
+                            &source,
+                            catalog,
+                            &companion,
+                            eff_dpi,
+                        ) {
+                            Ok(prep) => {
+                                desired_path = prep.path().to_path_buf();
+                                desired_prepared = true;
+                                // Drop the current engine BEFORE replacing
+                                // the cached prepared file: it may be open
+                                // on the old temp path, and Windows refuses
+                                // to delete a file crengine holds open
+                                // (the old TempPath would leak in %TEMP%).
+                                if self.engine_on_prepared {
+                                    self.engine = None;
+                                    self.engine_open_path = None;
+                                    self.engine_on_prepared = false;
+                                }
+                                self.prepared_key = Some(key);
+                                self.prepared = Some(prep);
+                                self.prepared_failed_key = None;
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "warning: companion prepared EPUB failed for {}: {e:#} \
+                                     (falling back to the original EPUB)",
+                                    source.display()
+                                );
+                                self.prepared_failed_key = Some(key);
+                            }
+                        }
+                    }
+                    _ => {} // no qualifying images: original == prepared layout
+                }
+            }
+        }
+        if self.engine.is_some()
+            && self.engine_open_path.as_deref() == Some(desired_path.as_path())
+        {
+            return Ok(());
+        }
+        let opened = {
+            let Some(assets) = self.assets.as_ref() else {
+                return Err("assets not prepared".to_string());
+            };
+            Engine::open(&desired_path, assets)
+        };
+        match opened {
+            Ok(engine) => {
+                self.engine = Some(engine);
+                self.engine_open_path = Some(desired_path);
+                self.engine_on_prepared = desired_prepared;
+                Ok(())
+            }
+            Err(e) => {
+                if desired_prepared {
+                    // The rewritten EPUB won't open: forget it (and don't
+                    // retry this key) so later Applies use the original.
+                    if let Some(key) = desired_key {
+                        self.prepared_failed_key = Some(key);
+                    }
+                    self.prepared = None;
+                    self.prepared_key = None;
+                }
+                if self.engine.is_some() {
+                    eprintln!(
+                        "warning: companion engine switch failed for {}: {e:#} \
+                         (keeping the current book)",
+                        source.display()
+                    );
+                    Ok(())
+                } else {
+                    Err(format!("{e:#}"))
+                }
+            }
+        }
     }
 }
 
@@ -629,22 +886,38 @@ fn worker_main(
                 }
                 let (run_id, settings) = newest;
                 state.settings = settings;
-                if state.engine.is_some() {
-                    let stem = state
-                        .current_path
-                        .as_deref()
-                        .map(crate::export::source_stem)
-                        .unwrap_or_default();
-                    run_conversion(
-                        &mut state.engine,
-                        &mut state.completed,
-                        &state.settings,
-                        &stem,
-                        &ev_tx,
-                        &cancel,
-                        run_id,
-                        false,
-                    );
+                if state.current_path.is_some() {
+                    let source = state.current_path.clone().expect("checked above");
+                    let stem = crate::export::source_stem(&source);
+                    let snapshot = state.settings.clone();
+                    // Reopen on the prepared EPUB when entering/leaving
+                    // CodeOnlyCompact (or the book changed); a no-op for
+                    // Off/Overlay toggles, which reuse the layout cache.
+                    match state.ensure_engine_source(&snapshot) {
+                        Ok(()) => {
+                            let comp = snapshot.companion;
+                            let prepared = state.engine_on_prepared;
+                            let ctx = state
+                                .catalog_for(&source, &comp)
+                                .map(|catalog| CompanionCtx { catalog, prepared });
+                            run_conversion(
+                                &mut state.engine,
+                                &mut state.completed,
+                                &snapshot,
+                                &stem,
+                                &source,
+                                ctx,
+                                &ev_tx,
+                                &cancel,
+                                run_id,
+                                false,
+                            );
+                        }
+                        Err(message) => {
+                            emit(&ev_tx, Event::Error(message));
+                            emit(&ev_tx, Event::Done);
+                        }
+                    }
                 } else {
                     // With no book open, Apply only stores the
                     // settings — but it must still end with its bare
@@ -716,27 +989,32 @@ fn handle_open(
             }
         }
     }
-    let assets = state.assets.as_ref().expect("assets prepared above");
-    match Engine::open(path, assets) {
-        Ok(engine) => {
-            state.engine = Some(engine);
-            state.current_path = Some(path.to_path_buf());
-            // A different book: the previous book's completed pages
-            // are not exportable under it.
-            state.completed = None;
-        }
-        Err(e) => {
-            state.clear_book();
-            emit(ev_tx, Event::Error(format!("{e:#}")));
-            emit(ev_tx, Event::Done);
-            return;
-        }
+    // A different book: the previous book's completed pages and caches
+    // are not usable under it. The engine is opened on the source the
+    // current settings need (prepared EPUB for CodeOnlyCompact).
+    state.clear_book();
+    state.current_path = Some(path.to_path_buf());
+    let settings_snapshot = state.settings.clone();
+    if let Err(message) = state.ensure_engine_source(&settings_snapshot) {
+        state.clear_book();
+        emit(ev_tx, Event::Error(message));
+        emit(ev_tx, Event::Done);
+        return;
     }
+    let companion_ctx = {
+        let comp = settings_snapshot.companion;
+        let prepared = state.engine_on_prepared;
+        state
+            .catalog_for(path, &comp)
+            .map(|catalog| CompanionCtx { catalog, prepared })
+    };
     run_conversion(
         &mut state.engine,
         &mut state.completed,
-        &state.settings,
+        &settings_snapshot,
         &crate::export::source_stem(path),
+        path,
+        companion_ctx,
         ev_tx,
         cancel,
         run_id,
@@ -771,6 +1049,8 @@ fn run_conversion(
     completed: &mut Option<CompletedBook>,
     settings: &ConvertSettings,
     source_stem: &str,
+    source_path: &Path,
+    companion_ctx: Option<CompanionCtx>,
     ev_tx: &mpsc::Sender<Event>,
     cancel: &Mutex<CancelState>,
     run_id: u64,
@@ -787,7 +1067,6 @@ fn run_conversion(
     };
 
     let eff_device = effective_device(settings.device, settings.orientation);
-    engine.set_device(eff_device);
     // Resolve the hyphenation language (Auto from the book) before
     // applying typography; metadata is readable pre-pagination.
     let mut typo = settings.typography.clone();
@@ -802,7 +1081,7 @@ fn run_conversion(
         crate::progress::effective_margins(typo.margin, &settings.progress);
     typo.margin_top = Some(margin_top);
     typo.margin_bottom = Some(margin_bottom);
-    engine.set_typography(&typo);
+    // (typography is applied below, as one layout unit with the device)
     // Rasterization derived from the output quality (rho.sh parity,
     // verified in x4converter.rho.sh/index.html's quality handler):
     // fast/1-bit = AA none + native (bytecode) hinting, so glyphs come
@@ -811,18 +1090,33 @@ fn run_conversion(
     // crengine's unconfigured default, so 2-bit renders stay
     // pixel-identical to pre-fix ones (measured: bytecode hinting in
     // 2-bit mode changed 7.5% of Martian p3 pixels, so it is NOT used
-    // there). Applied on EVERY run (Open and Apply alike) before
-    // pagination, and the wrapper re-sends it on each set_typography,
-    // so it cannot drift between runs on the same engine.
+    // there). Applied with every layout change below (an unchanged
+    // layout keeps the mode already on the book; the wrapper also
+    // re-sends it on each set_typography), so it cannot drift between
+    // runs on the same engine.
     let (font_antialiasing, font_hinting) = match settings.quality {
         Quality::OneBit => (crate::engine::FONT_AA_NONE, crate::engine::FONT_HINTING_BYTECODE),
         Quality::TwoBit => (crate::engine::FONT_AA_ALL, crate::engine::FONT_HINTING_AUTOHINT),
     };
-    engine.set_rendering(font_antialiasing, font_hinting);
+    // Apply device+typography+rasterization as one cached layout unit:
+    // when only non-layout settings changed (e.g. companion overlay
+    // toggles), `apply_layout` resends nothing and the cached page
+    // count is reused — no re-pagination. A changed layout (or a fresh
+    // engine) goes through the full apply + paginate path below.
+    let layout_changed =
+        engine.apply_layout(eff_device, &typo, font_antialiasing, font_hinting);
+    let paginate_result = if layout_changed {
+        engine.paginate()
+    } else {
+        match engine.cached_page_count() {
+            Some(n) => Ok(n),
+            None => engine.paginate(),
+        }
+    };
 
     // Paginate before reading the TOC so chapter start pages describe
     // the current layout; the event order is still Opened, Paginated.
-    let page_count = match engine.paginate() {
+    let page_count = match paginate_result {
         Ok(n) => n,
         Err(e) => {
             let message = format!("{e:#}");
@@ -881,6 +1175,13 @@ fn run_conversion(
     let width = eff_device.width;
     let height = eff_device.height;
     let mut pages: Vec<Vec<u8>> = Vec::with_capacity(page_count);
+    let companion_enabled =
+        settings.companion.mode.is_enabled() && companion_ctx.is_some();
+    let mut companion_records: HashMap<u32, CompanionImageRecord> = HashMap::new();
+    let companion_book_id = companion_ctx
+        .as_ref()
+        .map(|c| format!("{:06}", c.catalog.book_id))
+        .unwrap_or_default();
 
     let levels: u8 = match settings.quality {
         Quality::OneBit => 2,
@@ -938,10 +1239,17 @@ fn run_conversion(
         // Image rects are in unrotated page coordinates; dithering
         // below runs in those coordinates (rho dithers before its
         // finalize rotation too), so no rect mapping is needed.
-        let rects: Vec<Rect> = if settings.dither {
-            engine.image_rects(index)
+        // Companion on: extended rects (identity + boundary images)
+        // feed both dithering and stamping. Companion Off: legacy
+        // rects only, byte-identical to the pre-feature dither path.
+        let (rect_infos, rects): (Vec<ImageRectInfo>, Vec<Rect>) = if companion_enabled {
+            let infos = engine.image_rects_ex(index);
+            let rects = infos.iter().map(|i| i.rect).collect();
+            (infos, rects)
+        } else if settings.dither {
+            (Vec::new(), engine.image_rects(index))
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
 
         if settings.dither && !rects.is_empty() {
@@ -989,6 +1297,34 @@ fn run_conversion(
         };
         crate::progress::draw_progress(&mut gray, width, height, &settings.progress, &bar_info);
 
+        // Companion codes: stamped AFTER dithering and after the Dark
+        // Mode invert (and after the progress bar, so furniture can
+        // never paint over a code), at literal black/white. Preview
+        // decodes these exact encoded bytes, so parity is automatic.
+        if companion_enabled {
+            if let Some(ctx) = &companion_ctx {
+                // Prepared-build fallback (engine on the original EPUB
+                // in CodeOnly mode): degrade to overlay stamping —
+                // compact cards would blank full-size images without
+                // the layout collapse that makes them readable.
+                let mut effective_companion = settings.companion;
+                if effective_companion.mode == CompanionMode::CodeOnlyCompact && !ctx.prepared {
+                    effective_companion.mode = CompanionMode::OverlayOnImage;
+                }
+                stamp_companion_page(
+                    &mut gray,
+                    width,
+                    height,
+                    index,
+                    &rect_infos,
+                    &effective_companion,
+                    &ctx.catalog,
+                    &raw_toc,
+                    &mut companion_records,
+                );
+            }
+        }
+
         // Orientation 180°: rotate after drawing (rho rotates the
         // finished canvas), portrait dims unchanged.
         if settings.orientation == 2 {
@@ -1014,6 +1350,9 @@ fn run_conversion(
     // Whole run succeeded: atomically replace the exportable book.
     // Pages, quality, metadata, and TOC all come from this run, so
     // export can never mix formats or truncate.
+    let mut companion_records: Vec<CompanionImageRecord> =
+        companion_records.into_values().collect();
+    companion_records.sort_by_key(|r| r.id);
     *completed = Some(CompletedBook {
         pages: PageSet {
             pages,
@@ -1024,6 +1363,10 @@ fn run_conversion(
         metadata: meta,
         toc: chapters,
         source_stem: source_stem.to_string(),
+        source_path: source_path.to_path_buf(),
+        companion_records,
+        companion_book_id,
+        companion_mode: settings.companion.mode,
     });
     if !quiet {
         emit(ev_tx, Event::Done);
@@ -1048,6 +1391,160 @@ fn quantize_plain(value: u8, levels: u8) -> u8 {
         0
     } else {
         255
+    }
+}
+
+/// Top-level (depth-0) chapter title containing `page0` ("" when the
+/// page precedes the first top-level chapter or the TOC is empty).
+fn chapter_title_for_page(toc: &[TocEntry], page0: usize) -> String {
+    let mut best: Option<&TocEntry> = None;
+    for e in toc.iter().filter(|e| e.depth == 0) {
+        let start = e.start_page as usize;
+        if start <= page0 && best.is_none_or(|b| start > b.start_page as usize) {
+            best = Some(e);
+        }
+    }
+    best.map(|e| e.title.clone()).unwrap_or_default()
+}
+
+fn fill_rect_white(gray: &mut [u8], page_w: i32, page_h: i32, rect: Rect) {
+    let x0 = rect.x.max(0).min(page_w);
+    let y0 = rect.y.max(0).min(page_h);
+    let x1 = rect.x.saturating_add(rect.w).max(0).min(page_w);
+    let y1 = rect.y.saturating_add(rect.h).max(0).min(page_h);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    for y in y0..y1 {
+        let base = y as usize * page_w as usize + x0 as usize;
+        gray[base..base + (x1 - x0) as usize].fill(255);
+    }
+}
+
+/// Stamp companion codes for one finished page buffer (post-dither,
+/// post-invert, post-progress) and record first-stamped page/chapter per
+/// image id. Overlay stamps inside each matched image rect without
+/// touching layout; CodeOnly stamps into the placeholder rects crengine
+/// laid out (blanking them first, inside `stamp_compact`).
+#[allow(clippy::too_many_arguments)]
+fn stamp_companion_page(
+    gray: &mut [u8],
+    width: u16,
+    height: u16,
+    page0: usize,
+    infos: &[ImageRectInfo],
+    settings: &CompanionSettings,
+    catalog: &EpubCatalog,
+    toc: &[TocEntry],
+    records: &mut HashMap<u32, CompanionImageRecord>,
+) {
+    let (page_w, page_h) = (i32::from(width), i32::from(height));
+    let scale = settings.scale();
+    for info in infos {
+        // Resolve the rendered rect to a catalog image.
+        let cover_match = page0 == 0
+            && info.src.is_empty()
+            && info.rect.w >= page_w - 4
+            && info.rect.h >= page_h - 4;
+        let image = match settings.mode {
+            CompanionMode::OverlayOnImage => {
+                if let Some(img) = crate::companion::find_in_catalog(catalog, &info.src) {
+                    img
+                } else if cover_match {
+                    match catalog
+                        .cover_path
+                        .as_deref()
+                        .and_then(|p| catalog.by_archive_path(p))
+                    {
+                        Some(img) => img,
+                        None => continue,
+                    }
+                } else {
+                    continue;
+                }
+            }
+            CompanionMode::CodeOnlyCompact => {
+                if let Some(id) = crate::companion::placeholder_id_from_src(&info.src) {
+                    match catalog.by_id(id) {
+                        Some(img) => img,
+                        None => continue,
+                    }
+                } else if let Some(img) = crate::companion::find_in_catalog(catalog, &info.src) {
+                    img
+                } else if cover_match {
+                    match catalog
+                        .cover_path
+                        .as_deref()
+                        .and_then(|p| catalog.by_archive_path(p))
+                    {
+                        Some(img) => img,
+                        None => continue,
+                    }
+                } else {
+                    continue;
+                }
+            }
+            CompanionMode::Off => continue,
+        };
+        let alt = if image.alt.is_empty() {
+            info.alt.clone()
+        } else {
+            image.alt.clone()
+        };
+        let payload = companion_payload(catalog.book_id, image.id);
+        let rect = GrayRect::new(info.rect.x, info.rect.y, info.rect.w, info.rect.h);
+        let stamped = match settings.mode {
+            CompanionMode::OverlayOnImage => {
+                stamp_overlay(gray, page_w, page_h, rect, &payload, scale)
+            }
+            CompanionMode::CodeOnlyCompact => {
+                if cover_match && info.src.is_empty() {
+                    // Generated full-page cover (drawn by crengine from
+                    // the OPF cover item, so it cannot be collapsed by
+                    // layout): blank the page, stamp a centered strip.
+                    fill_rect_white(gray, page_w, page_h, info.rect);
+                    let card_h = compact_height(settings.compact_style, scale);
+                    let sub = GrayRect::new(
+                        info.rect.x,
+                        info.rect.y + (info.rect.h - card_h) / 2,
+                        info.rect.w,
+                        card_h,
+                    );
+                    let lines = if settings.compact_style == CompactStyle::MinimalCard {
+                        let avail = (sub.w - MINIMAL_CARD_PAD - badge_size(scale) as i32 - 8
+                            - MINIMAL_CARD_PAD)
+                            .max(0);
+                        card_label_lines(image.id, &alt, (avail / 12) as usize)
+                    } else {
+                        Vec::new()
+                    };
+                    stamp_compact(gray, page_w, page_h, sub, &payload, scale, settings.compact_style, &lines)
+                } else {
+                    let lines = if settings.compact_style == CompactStyle::MinimalCard {
+                        let avail = (rect.w - MINIMAL_CARD_PAD - badge_size(scale) as i32 - 8
+                            - MINIMAL_CARD_PAD)
+                            .max(0);
+                        card_label_lines(image.id, &alt, (avail / 12) as usize)
+                    } else {
+                        Vec::new()
+                    };
+                    stamp_compact(gray, page_w, page_h, rect, &payload, scale, settings.compact_style, &lines)
+                }
+            }
+            CompanionMode::Off => false,
+        };
+        if stamped && !records.contains_key(&image.id) {
+            records.insert(
+                image.id,
+                CompanionImageRecord {
+                    id: image.id,
+                    archive_path: image.archive_path.clone(),
+                    alt,
+                    page: page0 as u32 + 1,
+                    chapter: chapter_title_for_page(toc, page0),
+                },
+            );
+        }
     }
 }
 
@@ -1152,9 +1649,74 @@ fn do_export(
 
     emit(ev_tx, Event::ExportPhase("Writing"));
     match write_temp_then_rename(dest, &bytes) {
-        Ok(()) => emit(ev_tx, Event::Exported(dest.to_path_buf())),
+        Ok(()) => {
+            // Companion sidecar: written only here (actual export),
+            // never during preview runs, and only when the completed
+            // run stamped at least one image.
+            if !completed.companion_mode.is_enabled()
+                || completed.companion_records.is_empty()
+            {
+                emit(ev_tx, Event::Exported(dest.to_path_buf()));
+                return;
+            }
+            if run_cancelled(cancel, run_id) {
+                emit(ev_tx, Event::Error("Export cancelled".to_string()));
+                return;
+            }
+            emit(ev_tx, Event::ExportPhase("Writing companion images"));
+            let (title, author) =
+                export_title_author(completed, title_override, author_override);
+            let sidecar = crate::companion::build_xtcimg_bytes(
+                &completed.source_path,
+                &completed.companion_book_id,
+                &title,
+                &author,
+                &completed.companion_records,
+            );
+            match sidecar {
+                Ok(sidecar_bytes) => {
+                    let sidecar_dest = crate::companion::sidecar_path_for(dest);
+                    match write_temp_then_rename(&sidecar_dest, &sidecar_bytes) {
+                        Ok(()) => emit(ev_tx, Event::Exported(dest.to_path_buf())),
+                        Err(message) => emit(
+                            ev_tx,
+                            Event::Error(format!(
+                                "book written, but companion image bundle failed: {message}"
+                            )),
+                        ),
+                    }
+                }
+                Err(message) => emit(
+                    ev_tx,
+                    Event::Error(format!(
+                        "book written, but companion image bundle failed: {message}"
+                    )),
+                ),
+            }
+        }
         Err(message) => emit(ev_tx, Event::Error(message)),
     }
+}
+
+/// Effective export title/author: non-empty per-export overrides win
+/// over the completed book's metadata (shared by the container and the
+/// `.xtcimg` manifest so both always agree).
+fn export_title_author(
+    completed: &CompletedBook,
+    title_override: Option<&str>,
+    author_override: Option<&str>,
+) -> (String, String) {
+    let meta = &completed.metadata;
+    let pick = |override_: Option<&str>, fallback: &String| {
+        override_
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback)
+            .to_string()
+    };
+    (
+        pick(title_override, &meta.title),
+        pick(author_override, &meta.author),
+    )
 }
 
 /// Build the XTC/XTCH container bytes for a completed conversion.
@@ -1187,14 +1749,7 @@ fn build_container_bytes(
     // they may be stale (or set before the user cleared the field),
     // and consulting them would drop an edit-then-immediate-export.
     let meta = &completed.metadata;
-    let pick = |override_: Option<&str>, fallback: &String| {
-        override_
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(fallback)
-            .to_string()
-    };
-    let title = pick(title_override, &meta.title);
-    let author = pick(author_override, &meta.author);
+    let (title, author) = export_title_author(completed, title_override, author_override);
     let create_time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as u32)
@@ -1325,22 +1880,32 @@ fn do_export_all(
                 }
             }
         }
-        let assets = state.assets.as_ref().expect("assets prepared above");
-        let engine = match Engine::open(file, assets) {
-            Ok(engine) => engine,
-            Err(e) => {
-                failures.push(format!("{file_name}: {e:#}"));
-                continue;
-            }
-        };
         state.current_path = Some(file.clone());
         state.completed = None;
-        let mut engine_slot = Some(engine);
+        // Each batch file gets a fresh engine on its own source (the
+        // previous file's engine must never be reused as a fallback).
+        state.engine = None;
+        state.engine_open_path = None;
+        state.engine_on_prepared = false;
+        if let Err(message) = state.ensure_engine_source(&snapshot) {
+            failures.push(format!("{file_name}: {message}"));
+            continue;
+        }
+        let companion_ctx = {
+            let comp = snapshot.companion;
+            let prepared = state.engine_on_prepared;
+            state
+                .catalog_for(file, &comp)
+                .map(|catalog| CompanionCtx { catalog, prepared })
+        };
+        let mut engine_slot = state.engine.take();
         let outcome = run_conversion(
             &mut engine_slot,
             &mut state.completed,
             &snapshot,
             &crate::export::source_stem(file),
+            file,
+            companion_ctx,
             ev_tx,
             cancel,
             run_id,
@@ -1395,7 +1960,58 @@ fn do_export_all(
                     Err(e) => Err(e.to_string()),
                 };
                 match written {
-                    Ok(()) => succeeded += 1,
+                    Ok(()) => {
+                        succeeded += 1;
+                        // Companion sidecar rides in the batch ZIP next
+                        // to its book (same stem, `.xtcimg` extension).
+                        if !completed.companion_records.is_empty() {
+                            let side_base = entry_name
+                                .rsplit_once('.')
+                                .map(|(s, _)| s.to_string())
+                                .unwrap_or_else(|| entry_name.clone());
+                            let sidecar_options =
+                                zip::write::SimpleFileOptions::default().compression_method(
+                                    zip::CompressionMethod::Stored,
+                                );
+                            let (title, author) =
+                                export_title_author(&completed, None, None);
+                            let built_sidecar = crate::companion::build_xtcimg_bytes(
+                                &completed.source_path,
+                                &completed.companion_book_id,
+                                &title,
+                                &author,
+                                &completed.companion_records,
+                            );
+                            match built_sidecar {
+                                Ok(sidecar_bytes) => {
+                                    let mut sidecar_name =
+                                        format!("{side_base}.xtcimg");
+                                    let mut m = 2usize;
+                                    while !used_names.insert(sidecar_name.clone()) {
+                                        sidecar_name =
+                                            format!("{side_base} ({m}).xtcimg");
+                                        m += 1;
+                                    }
+                                    let sidecar_written = match writer
+                                        .start_file(&sidecar_name, sidecar_options)
+                                    {
+                                        Ok(()) => writer
+                                            .write_all(&sidecar_bytes)
+                                            .map_err(|e| e.to_string()),
+                                        Err(e) => Err(e.to_string()),
+                                    };
+                                    if let Err(message) = sidecar_written {
+                                        failures.push(format!(
+                                            "{file_name}: companion images: {message}"
+                                        ));
+                                    }
+                                }
+                                Err(message) => failures.push(format!(
+                                    "{file_name}: companion images: {message}"
+                                )),
+                            }
+                        }
+                    }
                     Err(message) => failures.push(format!("{file_name}: {message}")),
                 }
             }
@@ -1494,6 +2110,8 @@ fn restore_previous_book(
     if let Some(assets) = state.assets.as_ref() {
         if let Ok(engine) = Engine::open(prev, assets) {
             state.engine = Some(engine);
+            state.engine_open_path = Some(prev.clone());
+            state.engine_on_prepared = false;
             state.current_path = Some(prev.clone());
             state.completed = prev_completed.clone();
             return;
@@ -2098,6 +2716,305 @@ mod tests {
         let (_, _, inverted) = run_first_page(s);
         let expected: Vec<u8> = normal.iter().map(|p| 255 - p).collect();
         assert_eq!(inverted, expected, "negative page must decode inverted");
+    }
+
+    // ---- Companion Image Code integration helpers/tests ----
+
+    fn companion_test_png(width: u32, height: u32, value: u8) -> Vec<u8> {
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let mut crc_data = kind.to_vec();
+            crc_data.extend_from_slice(data);
+            out.extend_from_slice(&xtc_core::companion::crc32(&crc_data).to_be_bytes());
+        }
+        let mut raw: Vec<u8> = Vec::new();
+        for _ in 0..height {
+            raw.push(0);
+            raw.extend(std::iter::repeat(value).take(width as usize));
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in &raw {
+            a = (a + u32::from(byte)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        let adler = (b << 16) | a;
+        let mut zlib: Vec<u8> = vec![0x78, 0x01];
+        let mut blocks = raw.chunks(65_535).peekable();
+        loop {
+            let block = blocks.next().unwrap_or(&[]);
+            let last = blocks.peek().is_none();
+            zlib.push(if last { 1 } else { 0 });
+            #[allow(clippy::cast_possible_truncation)]
+            let len = block.len() as u16;
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&(!len).to_le_bytes());
+            zlib.extend_from_slice(block);
+            if last {
+                break;
+            }
+        }
+        zlib.extend_from_slice(&adler.to_be_bytes());
+        let mut png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let mut ihdr: Vec<u8> = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 0, 0, 0, 0]); // 8-bit grayscale
+        chunk(&mut png, b"IHDR", &ihdr);
+        chunk(&mut png, b"IDAT", &zlib);
+        chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    /// Temp EPUB: one chapter with the same 480x400 image four times amid
+    /// paragraphs (dedup to one companion id; CodeOnly saves ~4x290px).
+    fn write_companion_epub(dir: &Path, png: &[u8]) -> PathBuf {
+        use std::io::Write as _;
+        let lorem = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.";
+        let para = format!("<p>{}</p>", lorem.repeat(3));
+        let img = "<p><img src=\"../images/big.png\" alt=\"A chart\"/></p>";
+        let body = format!(
+            "<h1>Chapter 1</h1>{para}{para}{para}{img}{para}{para}{para}{img}{para}{para}{para}{img}{para}{para}{para}{img}{para}{para}{para}",
+        );
+        let chapter = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Chapter 1</title></head><body>{body}</body></html>"
+        );
+        let opf = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="BookID">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="BookID">x</dc:identifier><dc:title>Companion Book</dc:title><dc:creator>Tester</dc:creator><dc:language>en</dc:language></metadata>
+  <manifest>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="img1" href="images/big.png" media-type="image/png"/>
+  </manifest>
+  <spine toc="ncx"><itemref idref="ch1"/></spine>
+</package>"#;
+        let ncx = r#"<?xml version="1.0"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head><meta name="dtb:uid" content="x"/></head><docTitle><text>Companion Book</text></docTitle><navMap><navPoint id="n1" playOrder="1"><navLabel><text>Chapter 1</text></navLabel><content src="text/ch1.xhtml"/></navPoint></navMap></ncx>"#;
+        let container = r#"<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+        let path = dir.join("companion-book.epub");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let deflated = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file("mimetype", stored).unwrap();
+        zw.write_all(b"application/epub+zip").unwrap();
+        zw.start_file("META-INF/container.xml", deflated).unwrap();
+        zw.write_all(container.as_bytes()).unwrap();
+        zw.start_file("OEBPS/content.opf", deflated).unwrap();
+        zw.write_all(opf.as_bytes()).unwrap();
+        zw.start_file("OEBPS/toc.ncx", deflated).unwrap();
+        zw.write_all(ncx.as_bytes()).unwrap();
+        zw.start_file("OEBPS/text/ch1.xhtml", deflated).unwrap();
+        zw.write_all(chapter.as_bytes()).unwrap();
+        zw.start_file("OEBPS/images/big.png", deflated).unwrap();
+        zw.write_all(png).unwrap();
+        zw.finish().unwrap();
+        path
+    }
+
+    fn companion_diff_bbox(a: &[u8], b: &[u8], w: usize) -> Option<(usize, i32, i32, i32, i32)> {
+        let mut count = 0usize;
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (i32::MAX, i32::MAX, 0, 0);
+        for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+            if x != y {
+                count += 1;
+                let px = (i % w) as i32;
+                let py = (i / w) as i32;
+                min_x = min_x.min(px);
+                min_y = min_y.min(py);
+                max_x = max_x.max(px);
+                max_y = max_y.max(py);
+            }
+        }
+        (count > 0).then_some((count, min_x, min_y, max_x, max_y))
+    }
+
+    #[test]
+    fn companion_overlay_stamps_without_changing_pagination() {
+        use xtc_core::companion::CompanionMode;
+        let dir = tempfile::tempdir().unwrap();
+        let png = companion_test_png(480, 400, 128);
+        let epub = write_companion_epub(dir.path(), &png);
+
+        let w = WorkerHandle::spawn();
+        let mut off = ConvertSettings::default();
+        off.companion.mode = CompanionMode::Off;
+        w.send(Command::Apply(off));
+        w.send(Command::Open(epub.clone()));
+        let events = collect_until_dones(&w, 2, Duration::from_secs(120));
+        let off_pages: Vec<Vec<u8>> = page_datas(&events).into_iter().cloned().collect();
+        assert!(!off_pages.is_empty(), "off run must produce pages");
+
+        let mut ov = ConvertSettings::default();
+        ov.companion.mode = CompanionMode::OverlayOnImage;
+        w.send(Command::Apply(ov));
+        let events = collect_until_done(&w, Duration::from_secs(120));
+        let ov_pages: Vec<Vec<u8>> = page_datas(&events).into_iter().cloned().collect();
+        assert_eq!(
+            ov_pages.len(),
+            off_pages.len(),
+            "overlay must reuse the layout (no re-pagination)"
+        );
+
+        // Some page differs, and every difference lies inside one badge box.
+        let mut checked = false;
+        for (op, vp) in off_pages.iter().zip(ov_pages.iter()) {
+            if op == vp {
+                continue;
+            }
+            let a = xtc_core::decode::decode_page(op).unwrap();
+            let b = xtc_core::decode::decode_page(vp).unwrap();
+            let (count, min_x, min_y, max_x, max_y) =
+                companion_diff_bbox(&a.pixels, &b.pixels, a.width as usize)
+                    .expect("differing pages must have differing pixels");
+            assert!(count > 100, "badge must change many pixels, got {count}");
+            assert!(
+                max_x - min_x + 1 <= 58 && max_y - min_y + 1 <= 58,
+                "all overlay diffs must fit one 58px badge, got bbox \
+                 ({min_x},{min_y})-({max_x},{max_y})"
+            );
+            checked = true;
+            break;
+        }
+        assert!(checked, "overlay run must stamp at least one badge");
+
+        // Preview/Open/Apply never write a sidecar.
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.ends_with(".xtcimg"),
+                "no .xtcimg may be written during preview, found {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn companion_codeonly_reflows_and_export_writes_sidecar() {
+        use std::io::Read as _;
+        use xtc_core::companion::CompanionMode;
+        let dir = tempfile::tempdir().unwrap();
+        let png = companion_test_png(480, 400, 128);
+        let epub = write_companion_epub(dir.path(), &png);
+
+        let w = WorkerHandle::spawn();
+        w.send(Command::Apply(ConvertSettings::default()));
+        w.send(Command::Open(epub.clone()));
+        let events = collect_until_dones(&w, 2, Duration::from_secs(120));
+        let off_count = paginated_count(&events).expect("off run paginates");
+        assert!(off_count > 1);
+
+        let mut co = ConvertSettings::default();
+        co.companion.mode = CompanionMode::CodeOnlyCompact;
+        w.send(Command::Apply(co));
+        let events = collect_until_done(&w, Duration::from_secs(120));
+        let code_count = paginated_count(&events).expect("code-only run paginates");
+        assert!(
+            code_count < off_count,
+            "code-only must save pages by reflowing collapsed images \
+             (off={off_count}, code-only={code_count})"
+        );
+        assert!(
+            events.iter().any(|e| matches!(e, Event::Error(_)) ) == false,
+            "code-only run must not error: {events:?}"
+        );
+
+        let dest = dir.path().join("companion-book.xtc");
+        let sidecar = dir.path().join("companion-book.xtcimg");
+        assert!(!sidecar.exists(), "preview must not write the sidecar");
+        w.send(Command::Export {
+            path: dest.clone(),
+            title_override: None,
+            author_override: None,
+        });
+        let events = collect_until(&w, Duration::from_secs(120), |e| {
+            matches!(e, Event::Exported(_) | Event::Error(_))
+        });
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Exported(p) if *p == dest)),
+            "{events:?}"
+        );
+        assert!(dest.exists());
+        assert!(sidecar.exists(), "export must write <stem>.xtcimg next to the book");
+
+        let bytes = std::fs::read(&sidecar).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        let mut manifest = String::new();
+        {
+            let mut e = zip.by_name("manifest.json").unwrap();
+            assert_eq!(e.compression(), zip::CompressionMethod::Stored);
+            e.read_to_string(&mut manifest).unwrap();
+        }
+        let v: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(v["version"], 1);
+        assert_eq!(v["book_id"].as_str().unwrap().len(), 6);
+        assert_eq!(v["images"].as_array().unwrap().len(), 1, "reused image dedups to one record");
+        assert_eq!(v["images"][0]["id"], 1);
+        assert_eq!(v["images"][0]["file"], "img/0001.png");
+        assert!(v["images"][0]["page"].as_u64().unwrap() >= 1);
+        let mut img = Vec::new();
+        zip.by_name("img/0001.png")
+            .unwrap()
+            .read_to_end(&mut img)
+            .unwrap();
+        assert_eq!(img, png, "sidecar image bytes must be verbatim");
+    }
+
+    #[test]
+    fn companion_export_all_pairs_sidecars_with_deduped_stems() {
+        use xtc_core::companion::CompanionMode;
+        let dir = tempfile::tempdir().unwrap();
+        let png = companion_test_png(480, 400, 128);
+        let d1 = dir.path().join("a");
+        let d2 = dir.path().join("b");
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::create_dir_all(&d2).unwrap();
+        // Same filename ("companion-book.epub") in two folders.
+        let f1 = write_companion_epub(&d1, &png);
+        let f2 = write_companion_epub(&d2, &png);
+
+        let w = WorkerHandle::spawn();
+        let mut settings = ConvertSettings::default();
+        settings.companion.mode = CompanionMode::OverlayOnImage;
+        let zip_path = dir.path().join("all.zip");
+        w.send(Command::ExportAll {
+            files: vec![f1, f2],
+            zip_path: zip_path.clone(),
+            compress: false,
+            settings,
+        });
+        let events = collect_until(&w, Duration::from_secs(180), |e| {
+            matches!(e, Event::ExportAllFinished { .. } | Event::Error(_))
+        });
+        let finished = events.iter().find_map(|e| match e {
+            Event::ExportAllFinished {
+                succeeded,
+                failures,
+                ..
+            } => Some((*succeeded, failures.clone())),
+            _ => None,
+        });
+        assert_eq!(finished, Some((2, Vec::new())), "{events:?}");
+
+        let file = std::fs::File::open(&zip_path).unwrap();
+        let mut zip = zip::ZipArchive::new(file).unwrap();
+        let mut names: Vec<String> = zip.file_names().map(|s| s.to_string()).collect();
+        names.sort();
+        // Each sidecar must share its book's (deduped) stem.
+        assert_eq!(
+            names,
+            vec![
+                "companion-book (2).xtc".to_string(),
+                "companion-book (2).xtcimg".to_string(),
+                "companion-book.xtc".to_string(),
+                "companion-book.xtcimg".to_string(),
+            ]
+        );
     }
 
     #[test]

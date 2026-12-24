@@ -1,0 +1,450 @@
+package com.xtc.imageviewer.ui
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.SystemClock
+import android.util.Size
+import android.view.HapticFeedbackConstants
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size as UiSize
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import com.xtc.imageviewer.data.IndexedBook
+import com.xtc.imageviewer.scan.BarcodeAnalyzer
+import com.xtc.imageviewer.scan.CodeDetection
+import com.xtc.imageviewer.scan.ScannedPayload
+import kotlinx.coroutines.launch
+import java.util.concurrent.Executors
+
+internal fun clampZoomRatio(value: Float, min: Float, max: Float): Float =
+    value.coerceIn(min.coerceAtLeast(0.1f), max.coerceAtLeast(min))
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ScannerScreen(
+    state: XtcAppState,
+    onOpenLibrary: () -> Unit,
+    onPickFolder: () -> Unit,
+    onOpenImage: (IndexedBook, Int) -> Unit,
+) {
+    val context = LocalContext.current
+    val view = LocalView.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+
+    var hasPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted -> hasPermission = granted }
+    LaunchedEffect(Unit) {
+        if (!hasPermission) permissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    var camera by remember { mutableStateOf<Camera?>(null) }
+    var zoomStateValue by remember { mutableStateOf<androidx.camera.core.ZoomState?>(null) }
+    DisposableEffect(camera) {
+        val info = camera?.cameraInfo
+        val observer = androidx.lifecycle.Observer<androidx.camera.core.ZoomState> {
+            zoomStateValue = it
+        }
+        info?.zoomState?.observe(lifecycleOwner, observer)
+        onDispose { info?.zoomState?.removeObserver(observer) }
+    }
+    val zoomState = zoomStateValue
+    var zoomRatio by remember { mutableFloatStateOf(1.8f) }
+    var torchEnabled by remember { mutableStateOf(false) }
+    var showDebugSheet by remember { mutableStateOf(false) }
+    var debugOverlay by remember { mutableStateOf(false) }
+    var lastPayload by remember { mutableStateOf<String?>(null) }
+    var lastLatencyMs by remember { mutableLongStateOf(0L) }
+    var lastDetections by remember { mutableStateOf<List<CodeDetection>>(emptyList()) }
+    var frameWidth by remember { mutableIntStateOf(0) }
+    var frameHeight by remember { mutableIntStateOf(0) }
+    var unknownBookId by remember { mutableStateOf<String?>(null) }
+    var lastUnknownShownAt by remember { mutableLongStateOf(0L) }
+
+    fun setZoom(value: Float) {
+        val zs = zoomState
+        val clamped = clampZoomRatio(value, zs?.minZoomRatio ?: 1f, zs?.maxZoomRatio ?: 1f)
+        zoomRatio = clamped
+        camera?.cameraControl?.setZoomRatio(clamped)
+    }
+
+    fun fireHaptic() {
+        val constant = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            HapticFeedbackConstants.CONFIRM
+        } else {
+            @Suppress("DEPRECATION")
+            HapticFeedbackConstants.CLOCK_TICK
+        }
+        view.performHapticFeedback(constant)
+    }
+
+    val analyzer = remember {
+        BarcodeAnalyzer(
+            onDetections = { detections, w, h, latency ->
+                lastDetections = detections
+                frameWidth = w
+                frameHeight = h
+                lastLatencyMs = latency
+            },
+            onCode = { parsed: ScannedPayload, latency ->
+                lastPayload = parsed.raw
+                lastLatencyMs = latency
+                val book = state.byBookId[parsed.bookId]
+                if (book != null) {
+                    if (!state.inCooldown(parsed.raw)) {
+                        fireHaptic()
+                        onOpenImage(book, parsed.imageId)
+                    }
+                } else {
+                    val now = SystemClock.uptimeMillis()
+                    if (now - lastUnknownShownAt >= 2_000L) {
+                        lastUnknownShownAt = now
+                        unknownBookId = parsed.bookId
+                    }
+                }
+            },
+        )
+    }
+
+    val previewView = remember {
+        PreviewView(context).apply {
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        }
+    }
+    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+
+    DisposableEffect(hasPermission) {
+        var provider: ProcessCameraProvider? = null
+        if (hasPermission) {
+            val future = ProcessCameraProvider.getInstance(context)
+            future.addListener({
+                try {
+                    val processProvider = future.get()
+                    provider = processProvider
+                    val preview = Preview.Builder().build().also {
+                        it.setSurfaceProvider(previewView.surfaceProvider)
+                    }
+                    val analysis = ImageAnalysis.Builder()
+                        .setResolutionSelector(
+                            ResolutionSelector.Builder()
+                                .setResolutionStrategy(
+                                    ResolutionStrategy(
+                                        Size(1280, 720),
+                                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                                    )
+                                )
+                                .build()
+                        )
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .build()
+                        .also { it.setAnalyzer(analysisExecutor, analyzer) }
+                    val cam = processProvider.bindToLifecycle(
+                        lifecycleOwner,
+                        CameraSelector.DEFAULT_BACK_CAMERA,
+                        preview,
+                        analysis,
+                    )
+                    camera = cam
+                    // Default e-ink scan distance tuning (~20-25 cm).
+                    val zs = cam.cameraInfo.zoomState.value
+                    val initial = clampZoomRatio(
+                        1.8f, zs?.minZoomRatio ?: 1f, zs?.maxZoomRatio ?: 1f
+                    )
+                    zoomRatio = initial
+                    cam.cameraControl.setZoomRatio(initial)
+                } catch (e: Exception) {
+                    // No camera / provider failure: library stays usable.
+                }
+            }, ContextCompat.getMainExecutor(context))
+        }
+        onDispose {
+            analyzer.paused = true
+            provider?.unbindAll()
+            camera = null
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { analysisExecutor.shutdown() }
+    }
+
+    LaunchedEffect(camera, torchEnabled) {
+        camera?.cameraControl?.enableTorch(torchEnabled)
+    }
+
+    LaunchedEffect(unknownBookId) {
+        if (unknownBookId != null) {
+            kotlinx.coroutines.delay(4_000L)
+            unknownBookId = null
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        if (hasPermission) {
+            // PreviewView handles pinch-to-zoom and tap-to-focus natively
+            // (ZoomGestureDetector + metering factory); the zoom pills
+            // below drive the same camera zoom programmatically.
+            AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+            // Debug bounding boxes (approximate preview-space mapping).
+            if (debugOverlay && frameWidth > 0) {
+                Canvas(Modifier.fillMaxSize()) {
+                    val sx = size.width / frameWidth.toFloat()
+                    val sy = size.height / frameHeight.toFloat()
+                    for (det in lastDetections) {
+                        val half = 60f
+                        drawRect(
+                            color = Color.White,
+                            topLeft = Offset(
+                                (det.centerX - half) * sx,
+                                (det.centerY - half) * sy,
+                            ),
+                            size = UiSize(half * 2 * sx, half * 2 * sy),
+                            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2f),
+                        )
+                    }
+                }
+            }
+            // Center reticle (visual guide only; scanning is frame-wide
+            // with center-preference when multiple codes are present).
+            Box(
+                Modifier
+                    .align(Alignment.Center)
+                    .size(230.dp)
+                    .border(1.dp, Color.White.copy(alpha = 0.55f)),
+            )
+        }
+
+        // Top bar: always available (library works without camera).
+        // Black scrim + status-bar inset so it stays readable (and
+        // tappable) over bright e-ink previews and below the system bar.
+        Surface(
+            color = Color.Black.copy(alpha = 0.65f),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "XTCnator Companion",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White,
+                )
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = onOpenLibrary) {
+                    Icon(Icons.AutoMirrored.Filled.List, contentDescription = "Library", tint = Color.White)
+                    Text(" ${state.books.size}", color = Color.White)
+                }
+                IconButton(onClick = { showDebugSheet = true }) {
+                    Icon(
+                        Icons.Filled.Settings,
+                        contentDescription = "Scan debug",
+                        tint = Color.White,
+                    )
+                }
+            }
+        }
+
+        if (!hasPermission) {
+            Surface(
+                color = Color(0xFF111111),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.align(Alignment.Center).padding(24.dp),
+            ) {
+                Column(Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        "Camera permission is needed to scan companion codes.",
+                        color = Color.White,
+                    )
+                    Spacer(Modifier.size(12.dp))
+                    Button(onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }) {
+                        Text("Grant camera")
+                    }
+                }
+            }
+        } else if (state.treeUri == null) {
+            Surface(
+                color = Color(0xFF111111),
+                shape = RoundedCornerShape(16.dp),
+                // Sit above the zoom pills + navigation bar instead of
+                // overlapping them.
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(start = 16.dp, end = 16.dp, bottom = 76.dp),
+            ) {
+                Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        "Choose your .xtcimg folder to link scanned codes to books.",
+                        color = Color.White,
+                    )
+                    Spacer(Modifier.size(10.dp))
+                    Button(onClick = onPickFolder) { Text("Choose folder") }
+                }
+            }
+        }
+
+        // Unknown-book pill (debounced at the analyzer callback).
+        AnimatedVisibility(
+            visible = unknownBookId != null,
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 116.dp),
+        ) {
+            val bookId = unknownBookId
+            Surface(color = Color(0xFF222222), shape = RoundedCornerShape(24.dp)) {
+                Row(
+                    Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Book $bookId not in library", color = Color.White)
+                    TextButton(onClick = {
+                        unknownBookId = null
+                        scope.launch { state.reindex() }
+                    }) { Text("Re-index") }
+                    TextButton(onClick = { unknownBookId = null }) { Text("Dismiss") }
+                }
+            }
+        }
+
+        // Bottom controls: zoom pills + torch.
+        Row(
+            Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            for (z in listOf(1f, 1.5f, 2f, 3f)) {
+                val selected =
+                    kotlin.math.abs((zoomStateValue?.zoomRatio ?: zoomRatio) - z) < 0.1f
+                Surface(
+                    color = if (selected) Color.White else Color(0xFF222222),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                ) {
+                    Text(
+                        text = "${z}x",
+                        color = if (selected) Color.Black else Color.White,
+                        modifier = Modifier
+                            .clickable { setZoom(z) }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.size(8.dp))
+            val hasFlash = camera?.cameraInfo?.hasFlashUnit() == true
+            if (hasFlash) {
+                Surface(
+                    color = if (torchEnabled) Color.White else Color(0xFF222222),
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Text(
+                        text = "Torch",
+                        color = if (torchEnabled) Color.Black else Color.White,
+                        modifier = Modifier
+                            .clickable { torchEnabled = !torchEnabled }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
+            }
+        }
+
+        if (showDebugSheet) {
+            ModalBottomSheet(onDismissRequest = { showDebugSheet = false }) {
+                Column(Modifier.fillMaxWidth().padding(20.dp)) {
+                    Text("Scan debug", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.size(12.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Detection overlay", Modifier.weight(1f))
+                        Switch(checked = debugOverlay, onCheckedChange = { debugOverlay = it })
+                    }
+                    Spacer(Modifier.size(8.dp))
+                    Text("Last payload: ${lastPayload ?: "—"}")
+                    Text("Latency: ${lastLatencyMs} ms")
+                    Text("Detections in frame: ${lastDetections.size}")
+                    Text("Zoom: ${"%.2f".format(zoomStateValue?.zoomRatio ?: zoomRatio)}x")
+                    Spacer(Modifier.size(8.dp))
+                    Text(
+                        "Tip: 3 px/module codes (~44px) need steady focus at 1.8x+; " +
+                            "4 px/module (~58px) is the reliable default on X4/X3.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Spacer(Modifier.size(16.dp))
+                }
+            }
+        }
+    }
+}
+
+

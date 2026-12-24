@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod companion;
 mod assets;
 mod engine;
 mod export;
@@ -37,7 +38,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "xtc-converter",
+        "xtcnator",
         native_options,
         Box::new(|_cc| Ok(Box::new(app::App::new()))),
     )

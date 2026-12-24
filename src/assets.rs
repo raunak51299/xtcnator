@@ -229,16 +229,19 @@ impl Assets {
     /// (`directories::ProjectDirs` cache dir), reusing files that are
     /// already present with the expected length.
     pub fn prepare() -> Result<Assets> {
-        let base = match ProjectDirs::from("com", "xtc-converter", "xtc-converter") {
+        let base = match ProjectDirs::from("com", "xtcnator", "xtcnator") {
             Some(dirs) => dirs.cache_dir().to_path_buf(),
-            None => std::env::temp_dir().join("xtc-converter-cache"),
+            None => std::env::temp_dir().join("xtcnator-cache"),
         };
-        // One-time migration from the pre-rename cache: copy the legacy
+        // One-time migration from pre-rename caches: copy the legacy
         // fonts/hyph dirs (includes user-uploaded custom fonts) when the
         // new cache is empty. Best-effort; extraction below fills any gaps.
-        if !base.join("fonts").join("Literata-Regular.ttf").exists() {
+        for legacy_name in ["xtc-converter", "epub-to-xtc"] {
+            if base.join("fonts").join("Literata-Regular.ttf").exists() {
+                break;
+            }
             if let Some(legacy) =
-                ProjectDirs::from("com", "epub-to-xtc", "epub-to-xtc").map(|d| d.cache_dir().to_path_buf())
+                ProjectDirs::from("com", legacy_name, legacy_name).map(|d| d.cache_dir().to_path_buf())
             {
                 for sub in ["fonts", "hyph"] {
                     let src = legacy.join(sub);

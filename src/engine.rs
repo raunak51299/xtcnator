@@ -14,7 +14,8 @@
 use crate::assets::Assets;
 use anyhow::{Context, Result};
 use crengine_sys::{
-    xtc_book_close, xtc_book_image_rects, xtc_book_metadata, xtc_book_open, xtc_book_page_count,
+    xtc_book_close, xtc_book_image_rects, xtc_book_image_rects_ex, xtc_book_metadata,
+    xtc_book_open, xtc_book_page_count,
     xtc_book_paginate, xtc_book_render_page, xtc_book_set_rendering, xtc_book_set_screen,
     xtc_book_set_typography, xtc_book_toc, XtcBook, XtcRect,
 };
@@ -88,7 +89,7 @@ impl HyphMode {
 /// (EPUB) (don't force a face). Every field is applied absolutely on
 /// each `set_typography` call, including the Default/reset values,
 /// so toggling back and forth on one engine is exact.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Typography {
     pub font_face: String,
     pub font_size: u16,
@@ -173,6 +174,17 @@ pub struct Rect {
     pub h: i32,
 }
 
+/// One image on a page: its rect plus the authored image reference and
+/// alt/figcaption text reported by the wrapper (both empty for the
+/// generated cover page). Used to match rendered images to catalog ids.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageRectInfo {
+    pub rect: Rect,
+    /// Authored (percent-decoded) `src`/`href`, relative to its document.
+    pub src: String,
+    pub alt: String,
+}
+
 impl From<XtcRect> for Rect {
     fn from(r: XtcRect) -> Self {
         Rect {
@@ -240,9 +252,62 @@ impl Drop for EngineTestGuard {
     }
 }
 
+/// Layout inputs last applied via [`Engine::apply_layout`]; compared by
+/// value so an unchanged rerun (e.g. only companion-overlay settings
+/// toggled) can skip the FFI `set_*` calls and re-pagination entirely —
+/// the view's props already describe this layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppliedLayout {
+    device: Device,
+    typography: Typography,
+    font_antialiasing: i32,
+    font_hinting: i32,
+    /// Fingerprint of the assets font dir (names+sizes+mtimes): the
+    /// C++ wrapper re-registers font files inside set_typography, so a
+    /// custom font copied in since the last apply must invalidate the
+    /// cache even when every other layout input is unchanged.
+    font_fingerprint: u64,
+}
+
+/// Cheap fingerprint of a directory's immediate files (name, size,
+/// mtime), order-independent. 0-ish collisions are harmless here: a
+/// false "unchanged" only delays re-registration to the next
+/// layout-changing apply, same as a missed stat.
+fn font_dir_fingerprint(dir: &Path) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut entries: Vec<(String, u64, u64, u32)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let (len, secs, nanos): (u64, u64, u32) = match entry.metadata() {
+                Ok(m) => {
+                    let modified = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+                    match modified {
+                        Some(d) => (m.len(), d.as_secs(), d.subsec_nanos()),
+                        None => (m.len(), 0, 0),
+                    }
+                }
+                Err(_) => (0, 0, 0),
+            };
+            entries.push((name, len, secs, nanos));
+        }
+    }
+    entries.sort();
+    let mut hasher = DefaultHasher::new();
+    entries.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// An opened EPUB, backed by `crengine`.
 pub struct Engine {
     book: *mut XtcBook,
+    applied_layout: Option<AppliedLayout>,
+    cached_pages: Option<usize>,
+    font_dir: std::path::PathBuf,
     #[cfg(test)]
     _test_guard: EngineTestGuard,
 }
@@ -272,6 +337,9 @@ impl Engine {
         }
         Ok(Engine {
             book,
+            applied_layout: None,
+            cached_pages: None,
+            font_dir: assets.font_dir.clone(),
             #[cfg(test)]
             _test_guard,
         })
@@ -342,17 +410,62 @@ impl Engine {
         }
     }
 
+    /// Apply device + typography + rasterization as one layout unit.
+    /// Returns true when anything was (re)sent to the engine. When the
+    /// identical layout is already applied on this engine the FFI calls
+    /// are skipped entirely: the view already holds these props, so
+    /// keeping them avoids invalidating crengine's pagination — this is
+    /// what makes Off↔Overlay companion toggles re-render without
+    /// re-paginating. Any layout-relevant change (device, any typography
+    /// field incl. resolved hyphenation/margins, or rasterization) is
+    /// sent absolutely, exactly like the individual `set_*` calls.
+    pub fn apply_layout(
+        &mut self,
+        device: Device,
+        typography: &Typography,
+        font_antialiasing: i32,
+        font_hinting: i32,
+    ) -> bool {
+        let key = AppliedLayout {
+            device,
+            typography: typography.clone(),
+            font_antialiasing,
+            font_hinting,
+            font_fingerprint: font_dir_fingerprint(&self.font_dir),
+        };
+        if self.applied_layout.as_ref() == Some(&key) {
+            return false;
+        }
+        self.set_device(device);
+        self.set_typography(typography);
+        self.set_rendering(font_antialiasing, font_hinting);
+        self.applied_layout = Some(key);
+        true
+    }
+
+    /// Page count from the last successful [`Engine::paginate`] on this
+    /// engine, if any. Valid only while the layout is unchanged (callers
+    /// check that via `apply_layout`'s return value); direct `set_*`
+    /// calls (tests) do not update the layout key.
+    pub fn cached_page_count(&self) -> Option<usize> {
+        self.cached_pages
+    }
+
     /// Paginate with the current device/typography; returns the page count.
     pub fn paginate(&mut self) -> Result<usize> {
         let rc = unsafe { xtc_book_paginate(self.book) };
         if rc != 0 {
+            self.cached_pages = None;
             anyhow::bail!("pagination failed");
         }
         let n = unsafe { xtc_book_page_count(self.book) };
         if n <= 0 {
+            self.cached_pages = None;
             anyhow::bail!("pagination produced no pages");
         }
-        Ok(n as usize)
+        let n = n as usize;
+        self.cached_pages = Some(n);
+        Ok(n)
     }
 
     /// Render page `index` (0-based) as an 8-bit grayscale buffer.
@@ -384,6 +497,7 @@ impl Engine {
     /// pages return an empty vector. Note CSS background images are
     /// not <img> elements and are not reported (they are drawn as
     /// node backgrounds, not image nodes).
+    #[allow(dead_code)] // legacy rects-only API; production uses image_rects_ex
     pub fn image_rects(&mut self, index: usize) -> Vec<Rect> {
         let Ok(page) = i32::try_from(index) else {
             return Vec::new();
@@ -396,6 +510,46 @@ impl Engine {
         }
         buf.truncate((n as usize).min(buf.len()));
         buf.into_iter().map(Rect::from).collect()
+    }
+
+    /// Like [`Engine::image_rects`], but each rect carries the node's
+    /// authored `src` (percent-decoded, relative to its document) and
+    /// alt/figcaption text. The generated cover page reports empty
+    /// strings. Capacity is higher than the legacy call (256/page); the
+    /// strings are truncated to the stride limits (512/256 bytes).
+    pub fn image_rects_ex(&mut self, index: usize) -> Vec<ImageRectInfo> {
+        const CAPACITY: usize = 256;
+        const SRC_STRIDE: usize = 512;
+        const ALT_STRIDE: usize = 256;
+        let Ok(page) = i32::try_from(index) else {
+            return Vec::new();
+        };
+        let mut buf = vec![XtcRect::default(); CAPACITY];
+        let mut srcs = vec![0u8; CAPACITY * SRC_STRIDE];
+        let mut alts = vec![0u8; CAPACITY * ALT_STRIDE];
+        let n = unsafe {
+            xtc_book_image_rects_ex(
+                self.book,
+                page,
+                buf.as_mut_ptr(),
+                CAPACITY as i32,
+                srcs.as_mut_ptr() as *mut c_char,
+                SRC_STRIDE as i32,
+                alts.as_mut_ptr() as *mut c_char,
+                ALT_STRIDE as i32,
+            )
+        };
+        if n <= 0 {
+            return Vec::new();
+        }
+        let n = (n as usize).min(CAPACITY);
+        (0..n)
+            .map(|i| ImageRectInfo {
+                rect: Rect::from(buf[i]),
+                src: lossy_until_nul(&srcs[i * SRC_STRIDE..(i + 1) * SRC_STRIDE]),
+                alt: lossy_until_nul(&alts[i * ALT_STRIDE..(i + 1) * ALT_STRIDE]),
+            })
+            .collect()
     }
 
     /// Table of contents, in document order. `start_page` is 0-based.
@@ -645,6 +799,58 @@ mod tests {
         assert!(
             !found.is_empty(),
             "fixture image must be reported on some page (pages={pages})"
+        );
+    }
+
+    #[test]
+    fn image_rects_ex_reports_src_and_alt() {
+        let assets = Assets::prepare().unwrap();
+        let mut e = Engine::open(Path::new("tests/fixtures/mini.epub"), &assets).unwrap();
+        e.set_device(Device::X4);
+        e.set_typography(&Typography::default());
+        let pages = e.paginate().unwrap();
+        let mut found = Vec::new();
+        for index in 0..pages {
+            found.extend(e.image_rects_ex(index));
+        }
+        let hit = found
+            .iter()
+            .find(|info| info.src.contains("image1.png"))
+            .expect("fixture image src must be reported");
+        assert!(hit.rect.w > 0 && hit.rect.h > 0);
+        assert_eq!(hit.alt, "Fixture image");
+    }
+
+    #[test]
+    fn apply_layout_skips_unchanged_and_cached_pages_stick() {
+        let assets = Assets::prepare().unwrap();
+        let mut e = Engine::open(Path::new("tests/fixtures/mini.epub"), &assets).unwrap();
+        let typo = Typography::default();
+        assert!(e.apply_layout(Device::X4, &typo, FONT_AA_NONE, FONT_HINTING_BYTECODE));
+        let pages = e.paginate().unwrap();
+        assert_eq!(e.cached_page_count(), Some(pages));
+        // Identical layout: nothing resent, cached count still valid.
+        assert!(!e.apply_layout(Device::X4, &typo, FONT_AA_NONE, FONT_HINTING_BYTECODE));
+        assert_eq!(e.cached_page_count(), Some(pages));
+        // A typography change is a new layout.
+        let mut typo2 = typo.clone();
+        typo2.font_size += 1;
+        assert!(e.apply_layout(Device::X4, &typo2, FONT_AA_NONE, FONT_HINTING_BYTECODE));
+    }
+
+    #[test]
+    fn font_dir_fingerprint_changes_when_files_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = font_dir_fingerprint(dir.path());
+        std::fs::write(dir.path().join("a.ttf"), b"one").unwrap();
+        let one = font_dir_fingerprint(dir.path());
+        assert_ne!(empty, one, "adding a font file must change the fingerprint");
+        std::fs::write(dir.path().join("a.ttf"), b"one-two").unwrap();
+        assert_ne!(one, font_dir_fingerprint(dir.path()), "resizing must change it");
+        assert_eq!(
+            font_dir_fingerprint(dir.path()),
+            font_dir_fingerprint(dir.path()),
+            "unchanged dir must fingerprint stably"
         );
     }
 

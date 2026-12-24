@@ -6,3 +6,5 @@ license = "GPL-2.0-or-later"
 
 [dependencies]
 lz4_flex = "0.11"
+# Pure-Rust ECC200 DataMatrix encoder/decoder for companion codes.
+datamatrix = "0.4"

@@ -244,6 +244,67 @@ void copyUtf8(const lString32& s, char* dst, int cap) {
 // <p><img></p>); it remains as a fallback for block-boxed images.
 // Rects are later mapped to page pixels with
 // LVDocView::docToWindowPoint.
+std::string utf8Of(const lString32& s) {
+    return UnicodeToUtf8(s).c_str();
+}
+
+// Text of the first descendant (including `node` itself) named `name`,
+// depth-capped so a hostile DOM cannot recurse unboundedly.
+std::string findDescendantText(ldomNode* node, const char* name, int depth) {
+    if (!node || depth > 8) {
+        return "";
+    }
+    if (node->getNodeName() == name) {
+        return node->getText8().c_str();
+    }
+    int count = node->getChildCount();
+    for (int i = 0; i < count; i++) {
+        std::string t = findDescendantText(node->getChildNode((lUInt32)i), name, depth + 1);
+        if (!t.empty()) {
+            return t;
+        }
+    }
+    return "";
+}
+
+// Display text for an image node: its alt attribute, else the text of an
+// ancestor <figure>'s <figcaption> (or an ancestor <svg>'s <title>), else
+// its title attribute. Used only as a fallback when the Rust-side EPUB
+// catalog has no alt/caption for the image.
+std::string imageAltText(ldomNode* node) {
+    std::string alt = utf8Of(node->getAttributeValue("alt"));
+    if (!alt.empty()) {
+        return alt;
+    }
+    ldomNode* cur = node;
+    for (int up = 0; up < 8 && cur; up++) {
+        ldomNode* parent = cur->getParentNode();
+        if (!parent) {
+            break;
+        }
+        lString32 parentName = parent->getNodeName();
+        if (parentName == "figure") {
+            std::string t = findDescendantText(parent, "figcaption", 0);
+            if (!t.empty()) {
+                return t;
+            }
+        } else if (parentName == "svg") {
+            std::string t = findDescendantText(parent, "title", 0);
+            if (!t.empty()) {
+                return t;
+            }
+        }
+        cur = parent;
+    }
+    return utf8Of(node->getAttributeValue("title"));
+}
+
+struct CollectedImage {
+    lvRect rect;
+    std::string src; // authored (percent-decoded) image reference, may be ""
+    std::string alt; // alt / figcaption / title text, may be ""
+};
+
 struct ImageRectCollector : public ldomNodeCallback {
     // Hard bound on raw rects collected from one page. ldomXRange::
     // forEach cannot be aborted mid-walk (onElement's bool only stops
@@ -252,10 +313,14 @@ struct ImageRectCollector : public ldomNodeCallback {
     // push work; the caller dedups the bounded set and truncates to
     // its output buffer. Normal pages have tens of images at most.
     static constexpr size_t kMaxRects = 2048;
-    std::vector<lvRect> rects;
+    std::vector<CollectedImage> images;
+    // false on the legacy rects-only path: src/alt are not computed
+    // (keeps xtc_book_image_rects byte-identical to its pre-_ex
+    // behavior, including not paying for getObjectImageRefName).
+    bool collect_identity = true;
     void onText(ldomXRange*) override {}
     bool onElement(ldomXPointerEx* ptr) override {
-        if (rects.size() >= kMaxRects) {
+        if (images.size() >= kMaxRects) {
             return false;
         }
         if (!ptr) {
@@ -273,13 +338,208 @@ struct ImageRectCollector : public ldomNodeCallback {
                 node->getAbsRect(rc);
                 ok = rc.width() > 0 && rc.height() > 0;
             }
-            if (ok && rects.size() < kMaxRects) {
-                rects.push_back(rc);
+            if (ok && images.size() < kMaxRects) {
+                CollectedImage ci;
+                ci.rect = rc;
+                if (collect_identity) {
+                    // Authored reference RAW (src/href/xlink:href):
+                    // percent-decoding happens exactly once, in Rust,
+                    // so "%2520" filenames survive round-trip.
+                    ci.src = utf8Of(node->getObjectImageRefName(false));
+                    ci.alt = imageAltText(node);
+                }
+                images.push_back(ci);
             }
         }
         return true;
     }
 };
+
+// One image on a page: page-pixel rect plus authored src/alt (both empty
+// for the generated cover page, which has no DOM node).
+struct CollectedPageImage {
+    XtcRect rect;
+    std::string src;
+    std::string alt;
+};
+
+// Collect page-pixel image rects (+src/alt) for one page. Must be called
+// with g_mutex held. Shared by xtc_book_image_rects{,_ex}:
+//   extended=false (legacy xtc_book_image_rects): plain range walk,
+//     rect-only dedup, no identity capture — byte-identical to the
+//     pre-_ex behavior (used for dithering when companion is Off).
+//   extended=true (_ex): boundary-node expansion + content-bottom
+//     filter (below), identity capture, (rect,src) dedup.
+std::vector<CollectedPageImage> collectPageImages(XtcBookImpl* b, int page_index, bool extended) {
+    std::vector<CollectedPageImage> found;
+    if (!b || !b->view || !b->view->isDocumentOpened()) {
+        return found;
+    }
+    int total = ensurePaginated(b);
+    if (page_index < 0 || page_index >= total) {
+        return found;
+    }
+    LVRendPageList* pages = b->view->getPageList();
+    if (!pages || page_index >= pages->length()) {
+        return found;
+    }
+    LVRendPageInfo* page = (*pages)[page_index];
+    if (page->flags & RN_PAGE_TYPE_COVER) {
+        // Generated cover page (drawCoverTo): the whole page is the
+        // cover image, so the caller may dither the full page rect.
+        // (getPageDocumentRange returns null for cover pages.)
+        found.push_back(CollectedPageImage{XtcRect{0, 0, b->width, b->height}, "", ""});
+        return found;
+    }
+    // Position the view on this page so docToWindowPoint maps
+    // document coordinates onto this page's pixels, then walk
+    // the page's document range collecting <img>/<image> nodes.
+    b->view->SetPos(page->start, false);
+    LVRef<ldomXRange> range = b->view->getPageDocumentRange(page_index);
+    if (!range.isNull()) {
+        // Extend the walk's end just past the boundary node:
+        // ldomXRange::forEach stops when start == end, so an <img>
+        // sitting exactly AT this page's range end (the last formatted
+        // object on the page, with the next page starting right after
+        // it) is visited by NEITHER page's walk and would never be
+        // reported (observed with Sapiens f003: rendered on page 44,
+        // absent from every page's rects). Advancing the end to the
+        // next outer element includes that boundary node and nothing
+        // after it — extending to the next page's end instead would
+        // also surface the next page's first image here (where it maps
+        // inside this page's flow area and stamps an orphan badge).
+        // Two wrinkles handled in the loop below: an empty inline
+        // anchor/span/br AT the end must be stepped over as well (the
+        // image may be the following node), and a boundary image that
+        // is the last element of its document (Sapiens title.jpg on
+        // the title page) has no next outer element at all — there the
+        // walk extends to the document end instead.
+        LVRef<ldomXRange> walk_range = range;
+        if (extended) {
+            ldomXPointerEx expanded_end = range->getEnd();
+            bool advanced = false;
+            bool need_doc_end = false;
+            for (int step = 0; step < 16; step++) {
+                ldomNode* before = expanded_end.getNode();
+                lString32 before_name = before ? before->getNodeName() : lString32();
+                bool before_is_image = before_name == "img" || before_name == "image";
+                bool before_is_trivial = before && before->isElement() &&
+                    before->getChildCount() == 0 &&
+                    (before_name == "a" || before_name == "span" || before_name == "br");
+                ldomXPointerEx trial = expanded_end;
+                if (!trial.nextOuterElement()) {
+                    need_doc_end = true;
+                    break;
+                }
+                expanded_end = trial;
+                advanced = true;
+                if (before_is_image || !before_is_trivial) {
+                    break;
+                }
+            }
+            if (need_doc_end || !advanced) {
+                while (expanded_end.parent()) {
+                }
+                if (expanded_end.getNode()) {
+                    expanded_end.setOffset(expanded_end.getNode()->getChildCount());
+                    advanced = expanded_end.compare(range->getStart()) > 0;
+                }
+            }
+            if (advanced && expanded_end.compare(range->getStart()) > 0) {
+                walk_range = LVRef<ldomXRange>(
+                    new ldomXRange(range->getStart(), expanded_end, range->getFlags()));
+            }
+        }
+        // Membership in the ORIGINAL range decides which collected
+        // images are boundary additions (see above): those are only
+        // kept when their mapped rect ends above the content bottom
+        // (page height minus the bottom margin). An image crengine
+        // pushed to the next page because it crosses the content
+        // bottom (e.g. Sapiens map_1 on the preceding text page) is
+        // also a boundary addition by flow position, and must not be
+        // reported here; one that fits (f003) is rendered on this page.
+        ImageRectCollector orig_collector;
+        orig_collector.collect_identity = extended;
+        if (extended) {
+            range->forEach(&orig_collector);
+        }
+        ImageRectCollector collector;
+        collector.collect_identity = extended;
+        walk_range->forEach(&collector);
+        lvRect margins = b->view->getPageMargins();
+        const int content_bottom = b->height - margins.bottom;
+        for (const CollectedImage& ci : collector.images) {
+            const lvRect& drc = ci.rect;
+            lvPoint tl(drc.left, drc.top);
+            lvPoint br(drc.right, drc.bottom);
+            int rx, ry, rw, rh;
+            if (b->view->docToWindowPoint(tl, false, false) &&
+                b->view->docToWindowPoint(br, true, false)) {
+                rx = tl.x;
+                ry = tl.y;
+                rw = br.x - tl.x;
+                rh = br.y - tl.y;
+            } else {
+                // Fallback (image extends past the page edges):
+                // manual doc->page mapping as in drawPageTo.
+                rx = drc.left + margins.left;
+                ry = drc.top - page->start + margins.top;
+                rw = drc.width();
+                rh = drc.height();
+            }
+            if (rw <= 0 || rh <= 0) {
+                continue;
+            }
+            bool boundary_only = true;
+            if (extended) {
+                for (const CollectedImage& oc : orig_collector.images) {
+                    if (oc.src == ci.src && oc.rect.left == ci.rect.left &&
+                        oc.rect.top == ci.rect.top && oc.rect.right == ci.rect.right &&
+                        oc.rect.bottom == ci.rect.bottom) {
+                        boundary_only = false;
+                        break;
+                    }
+                }
+            }
+            if (extended && boundary_only && ry + rh > content_bottom + 2) {
+                continue;
+            }
+            XtcRect rect{rx, ry, rw, rh};
+            bool dup = false;
+            for (const CollectedPageImage& seen : found) {
+                if (seen.rect.x == rect.x && seen.rect.y == rect.y &&
+                    seen.rect.w == rect.w && seen.rect.h == rect.h &&
+                    (!extended || seen.src == ci.src)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                found.push_back(CollectedPageImage{rect, ci.src, ci.alt});
+            }
+        }
+    }
+    return found;
+}
+
+void copyUtf8Str(const std::string& s, char* dst, int cap) {
+    if (!dst || cap <= 0) {
+        return;
+    }
+    size_t n = s.size();
+    if (n > (size_t)cap - 1) {
+        n = (size_t)cap - 1;
+        // Don't split a multi-byte UTF-8 sequence at the cut: back off
+        // while the first excluded byte is a continuation byte (the
+        // length then ends just before that sequence's lead byte).
+        while (n > 0 && n < s.size() &&
+               ((unsigned char)s[n] & 0xC0) == 0x80) {
+            n--;
+        }
+    }
+    std::memcpy(dst, s.c_str(), n);
+    dst[n] = '\0';
+}
 
 // Hard recursion-depth cap for the TOC walk: a hostile EPUB can nest
 // LVTocItem children arbitrarily deep, and unbounded recursion here
@@ -334,7 +594,12 @@ XtcBook* xtc_book_open(const char* epub_path, const char* font_dir, const char* 
     LVDocView* view = new LVDocView(8, false);
     // Clean page bitmaps: no header/footer furniture drawn into renders.
     view->setPageHeaderInfo(PGHDR_NONE);
-    if (!view->LoadDocument(epub_path)) {
+    // The Rust side passes UTF-8 paths, but LoadDocument(const char*)
+    // reinterprets them via LocalToUnicode (CP_ACP on Windows), which
+    // mangles any non-ASCII filename (e.g. Devanagari) into a
+    // nonexistent path. Decode UTF-8 explicitly and use the
+    // lChar32 overload instead.
+    if (!view->LoadDocument(Utf8ToUnicode(lString8(epub_path)).c_str())) {
         delete view;
         return nullptr;
     }
@@ -738,78 +1003,40 @@ const unsigned char* xtc_book_render_page(XtcBook* book, int page_index,
 
 int xtc_book_image_rects(XtcBook* book, int page_index, XtcRect* out, int capacity) {
     try {
-    if (!book || capacity <= 0) {
+    if (!book || !out || capacity <= 0) {
         return 0;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    XtcBookImpl* b = impl(book);
-    if (!b->view || !b->view->isDocumentOpened()) {
-        return 0;
-    }
-    int total = ensurePaginated(b);
-    if (page_index < 0 || page_index >= total) {
-        return 0;
-    }
-    LVRendPageList* pages = b->view->getPageList();
-    if (!pages || page_index >= pages->length()) {
-        return 0;
-    }
-    LVRendPageInfo* page = (*pages)[page_index];
-    std::vector<XtcRect> found;
-    if (page->flags & RN_PAGE_TYPE_COVER) {
-        // Generated cover page (drawCoverTo): the whole page is the
-        // cover image, so the caller may dither the full page rect.
-        // (getPageDocumentRange returns null for cover pages.)
-        found.push_back(XtcRect{0, 0, b->width, b->height});
-    } else {
-        // Position the view on this page so docToWindowPoint maps
-        // document coordinates onto this page's pixels, then walk
-        // the page's document range collecting <img>/<image> nodes.
-        b->view->SetPos(page->start, false);
-        LVRef<ldomXRange> range = b->view->getPageDocumentRange(page_index);
-        if (!range.isNull()) {
-            ImageRectCollector collector;
-            range->forEach(&collector);
-            lvRect margins = b->view->getPageMargins();
-            for (const lvRect& drc : collector.rects) {
-                lvPoint tl(drc.left, drc.top);
-                lvPoint br(drc.right, drc.bottom);
-                int rx, ry, rw, rh;
-                if (b->view->docToWindowPoint(tl, false, false) &&
-                    b->view->docToWindowPoint(br, true, false)) {
-                    rx = tl.x;
-                    ry = tl.y;
-                    rw = br.x - tl.x;
-                    rh = br.y - tl.y;
-                } else {
-                    // Fallback (image extends past the page edges):
-                    // manual doc->page mapping as in drawPageTo.
-                    rx = drc.left + margins.left;
-                    ry = drc.top - page->start + margins.top;
-                    rw = drc.width();
-                    rh = drc.height();
-                }
-                if (rw <= 0 || rh <= 0) {
-                    continue;
-                }
-                XtcRect rect{rx, ry, rw, rh};
-                bool dup = false;
-                for (const XtcRect& seen : found) {
-                    if (seen.x == rect.x && seen.y == rect.y && seen.w == rect.w &&
-                        seen.h == rect.h) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (!dup) {
-                    found.push_back(rect);
-                }
-            }
-        }
-    }
+    std::vector<CollectedPageImage> found = collectPageImages(impl(book), page_index, false);
     int n = (int)std::min(found.size(), (size_t)capacity);
     for (int i = 0; i < n; i++) {
-        out[i] = found[(size_t)i];
+        out[i] = found[(size_t)i].rect;
+    }
+    return n;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int xtc_book_image_rects_ex(XtcBook* book, int page_index, XtcRect* out, int capacity,
+                            char* src_buf, int src_stride, char* alt_buf, int alt_stride) {
+    try {
+    if (!book || !out || capacity <= 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    std::vector<CollectedPageImage> found = collectPageImages(impl(book), page_index, true);
+    int n = (int)std::min(found.size(), (size_t)capacity);
+    for (int i = 0; i < n; i++) {
+        out[i] = found[(size_t)i].rect;
+        if (src_buf && src_stride > 0) {
+            copyUtf8Str(found[(size_t)i].src, src_buf + (size_t)i * (size_t)src_stride,
+                        src_stride);
+        }
+        if (alt_buf && alt_stride > 0) {
+            copyUtf8Str(found[(size_t)i].alt, alt_buf + (size_t)i * (size_t)alt_stride,
+                        alt_stride);
+        }
     }
     return n;
     } catch (...) {

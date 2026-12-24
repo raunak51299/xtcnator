@@ -462,6 +462,17 @@ impl App {
             progress_edge_margin: self.settings.progress.edge_margin,
             progress_side_margin: self.settings.progress.side_margin,
             custom_fonts: self.custom_fonts.clone(),
+            companion_mode: self.settings.companion.mode.as_stable_str().to_string(),
+            companion_keep_cover: self.settings.companion.keep_cover,
+            companion_module_scale: self.settings.companion.scale(),
+            companion_compact_style: self
+                .settings
+                .companion
+                .compact_style
+                .as_stable_str()
+                .to_string(),
+            companion_min_width: self.settings.companion.min_width,
+            companion_min_height: self.settings.companion.min_height,
         }
     }
 
@@ -1686,6 +1697,140 @@ impl App {
                         self.mark_dirty();
                     }
 
+                    // Companion Image Code: optional DataMatrix stamps
+                    // linking to full-color originals in a `.xtcimg`
+                    // sidecar (written on export only). Sub-options are
+                    // visible/enabled only when a mode is on; the style
+                    // picker shows only in CodeOnlyCompact. Every change
+                    // reruns: Overlay re-renders from the layout cache,
+                    // CodeOnly re-paginates the prepared EPUB.
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("Companion Image Code (.xtcimg)").strong(),
+                    );
+                    let before_companion = self.settings.companion;
+                    let shown_mode = match self.settings.companion.mode {
+                        xtc_core::companion::CompanionMode::Off => "Off",
+                        xtc_core::companion::CompanionMode::OverlayOnImage => {
+                            "Overlay on image"
+                        }
+                        xtc_core::companion::CompanionMode::CodeOnlyCompact => {
+                            "Code only (compact)"
+                        }
+                    };
+                    egui::ComboBox::from_label("Companion images")
+                        .selected_text(shown_mode)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.settings.companion.mode,
+                                xtc_core::companion::CompanionMode::Off,
+                                "Off",
+                            );
+                            ui.selectable_value(
+                                &mut self.settings.companion.mode,
+                                xtc_core::companion::CompanionMode::OverlayOnImage,
+                                "Overlay on image",
+                            );
+                            ui.selectable_value(
+                                &mut self.settings.companion.mode,
+                                xtc_core::companion::CompanionMode::CodeOnlyCompact,
+                                "Code only (compact)",
+                            );
+                        });
+                    let companion_on = self.settings.companion.mode.is_enabled();
+                    ui.add_enabled_ui(companion_on, |ui| {
+                        ui.checkbox(
+                            &mut self.settings.companion.keep_cover,
+                            "Keep cover image",
+                        );
+                        let shown_scale = if self.settings.companion.scale() == 3 {
+                            "3 px per module"
+                        } else {
+                            "4 px per module"
+                        };
+                        egui::ComboBox::from_label("Code size")
+                            .selected_text(shown_scale)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.settings.companion.module_scale,
+                                    3u8,
+                                    "3 px per module",
+                                );
+                                ui.selectable_value(
+                                    &mut self.settings.companion.module_scale,
+                                    4u8,
+                                    "4 px per module",
+                                );
+                            });
+                        if self.settings.companion.mode
+                            == xtc_core::companion::CompanionMode::CodeOnlyCompact
+                        {
+                            let shown_style = match self.settings.companion.compact_style {
+                                xtc_core::companion::CompactStyle::BareSquare => "Bare square",
+                                xtc_core::companion::CompactStyle::MinimalCard => {
+                                    "Minimal card"
+                                }
+                            };
+                            egui::ComboBox::from_label("Compact style")
+                                .selected_text(shown_style)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.settings.companion.compact_style,
+                                        xtc_core::companion::CompactStyle::BareSquare,
+                                        "Bare square",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.settings.companion.compact_style,
+                                        xtc_core::companion::CompactStyle::MinimalCard,
+                                        "Minimal card",
+                                    );
+                                });
+                        }
+                        let mut min_w = f32::from(self.settings.companion.min_width);
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut min_w, 40.0..=400.0)
+                                    .text("Min image width")
+                                    .suffix(" px"),
+                            )
+                            .changed()
+                        {
+                            self.settings.companion.min_width = min_w.round() as u16;
+                        }
+                        let mut min_h = f32::from(self.settings.companion.min_height);
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut min_h, 40.0..=400.0)
+                                    .text("Min image height")
+                                    .suffix(" px"),
+                            )
+                            .changed()
+                        {
+                            self.settings.companion.min_height = min_h.round() as u16;
+                        }
+                        if self.settings.companion.scale() == 3 {
+                            ui.label(
+                                egui::RichText::new(
+                                    "3 px/module is small — may be hard to scan \
+                                     on the device screen.",
+                                )
+                                .weak(),
+                            );
+                        }
+                    });
+                    if companion_on {
+                        ui.label(
+                            egui::RichText::new(
+                                "Codes link to full-color originals in \
+                                 <stem>.xtcimg, written on export.",
+                            )
+                            .weak(),
+                        );
+                    }
+                    if self.settings.companion != before_companion {
+                        self.mark_dirty();
+                    }
+
                     // Dark Mode (Negative): post-render pixel invert
                     // in the worker. Marked dirty like typography so
                     // preview + export stay in sync (a rerun re-encodes
@@ -2459,6 +2604,14 @@ mod tests {
         app.settings.progress.side_margin = 9;
         app.compress = true;
         app.window_size = [900.0, 640.0];
+        app.settings.companion.mode =
+            xtc_core::companion::CompanionMode::CodeOnlyCompact;
+        app.settings.companion.keep_cover = false;
+        app.settings.companion.module_scale = 3;
+        app.settings.companion.compact_style =
+            xtc_core::companion::CompactStyle::BareSquare;
+        app.settings.companion.min_width = 200;
+        app.settings.companion.min_height = 180;
 
         let s = app.settings_snapshot();
         assert_eq!(s.device, "X3");
@@ -2493,6 +2646,11 @@ mod tests {
         assert_eq!(s.progress_edge_margin, 7);
         assert_eq!(s.progress_side_margin, 9);
         assert!(s.compress);
+        assert_eq!(s.companion_mode, "code_only_compact");
+        assert!(!s.companion_keep_cover);
+        assert_eq!(s.companion_module_scale, 3);
+        assert_eq!(s.companion_compact_style, "bare_square");
+        assert_eq!((s.companion_min_width, s.companion_min_height), (200, 180));
         assert_eq!(s.window_width, 900.0);
         assert_eq!(s.window_height, 640.0);
 
@@ -2505,6 +2663,7 @@ mod tests {
         assert_eq!(back.orientation, 1);
         assert!(back.negative);
         assert_eq!(back.progress, app.settings.progress);
+        assert_eq!(back.companion, app.settings.companion);
     }
 
     #[test]

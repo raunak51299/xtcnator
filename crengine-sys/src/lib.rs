@@ -66,6 +66,16 @@ extern "C" {
         out: *mut XtcRect,
         capacity: c_int,
     ) -> c_int;
+    pub fn xtc_book_image_rects_ex(
+        book: *mut XtcBook,
+        page_index: c_int,
+        out: *mut XtcRect,
+        capacity: c_int,
+        src_buf: *mut c_char,
+        src_stride: c_int,
+        alt_buf: *mut c_char,
+        alt_stride: c_int,
+    ) -> c_int;
     pub fn xtc_book_toc(
         book: *mut XtcBook,
         titles: *mut c_char,

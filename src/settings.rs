@@ -1,8 +1,9 @@
 //! Persisted user settings (JSON).
 //!
 //! Stored at `settings.json` in the config dir reported by
-//! `directories::ProjectDirs::from("", "", "xtc-converter")` (the
-//! pre-rename "epub-to-xtc" file is migrated on first load). Loading is
+//! `directories::ProjectDirs::from("", "", "xtcnator")` (the
+//! pre-rename "xtc-converter"/"epub-to-xtc" files are migrated on
+//! first load). Loading is
 //! tolerant: any error (missing file, unreadable, malformed JSON) falls
 //! back to [`Settings::default`], and unknown fields are ignored so a
 //! newer file still loads in this build. Saving is best-effort: a
@@ -15,6 +16,7 @@
 use crate::engine::{Device, HyphMode, Typography};
 use crate::progress::ProgressSettings;
 use crate::worker::{ConvertSettings, Quality};
+use xtc_core::companion::{CompanionMode, CompanionSettings, CompactStyle};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -108,6 +110,22 @@ pub struct Settings {
     pub progress_side_margin: u16,
     /// Custom fonts uploaded by the user (copied into the font cache).
     pub custom_fonts: Vec<CustomFont>,
+    // Companion Image Code (`.xtcimg`), flattened like the progress
+    // suite. Modes/styles are stable strings ("off" /
+    // "overlay_on_image" / "code_only_compact"; "bare_square" /
+    // "minimal_card"); unknown values map to the defaults.
+    /// "off" (default) / "overlay_on_image" / "code_only_compact".
+    pub companion_mode: String,
+    /// True: keep the cover image unstamped/unhidden (default).
+    pub companion_keep_cover: bool,
+    /// DataMatrix module size in px: 3 or 4 (default 4).
+    pub companion_module_scale: u8,
+    /// "minimal_card" (default) / "bare_square" (CodeOnlyCompact only).
+    pub companion_compact_style: String,
+    /// Minimum intrinsic image width in px to qualify (default 160).
+    pub companion_min_width: u16,
+    /// Minimum intrinsic image height in px to qualify (default 120).
+    pub companion_min_height: u16,
 }
 
 impl Default for Settings {
@@ -158,6 +176,12 @@ impl Default for Settings {
             progress_edge_margin: progress.edge_margin,
             progress_side_margin: progress.side_margin,
             custom_fonts: Vec::new(),
+            companion_mode: CompanionMode::Off.as_stable_str().to_string(),
+            companion_keep_cover: true,
+            companion_module_scale: 4,
+            companion_compact_style: CompactStyle::MinimalCard.as_stable_str().to_string(),
+            companion_min_width: 160,
+            companion_min_height: 120,
         }
     }
 }
@@ -220,12 +244,12 @@ pub fn register_custom_font(src: &Path, font_dir: &Path) -> std::io::Result<Cust
 impl Settings {
     /// Path of the JSON settings file in the config dir.
     pub fn config_path() -> Option<PathBuf> {
-        directories::ProjectDirs::from("", "", "xtc-converter")
+        directories::ProjectDirs::from("", "", "xtcnator")
             .map(|dirs| dirs.config_dir().join("settings.json"))
     }
 
-    /// One-time migration from the pre-rename project name: if the new
-    /// settings file doesn't exist yet but the legacy one does, copy it
+    /// One-time migration from pre-rename project names: if the new
+    /// settings file doesn't exist yet but a legacy one does, copy it
     /// over (best-effort) so existing preferences survive the rename.
     fn migrate_legacy_settings() {
         let Some(new_path) = Self::config_path() else {
@@ -234,16 +258,20 @@ impl Settings {
         if new_path.exists() {
             return;
         }
-        let Some(old_path) = directories::ProjectDirs::from("", "", "epub-to-xtc")
-            .map(|dirs| dirs.config_dir().join("settings.json"))
-        else {
-            return;
-        };
-        if old_path.exists() {
-            if let Some(parent) = new_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+        for legacy in ["xtc-converter", "epub-to-xtc"] {
+            let Some(old_path) = directories::ProjectDirs::from("", "", legacy)
+                .map(|dirs| dirs.config_dir().join("settings.json"))
+            else {
+                continue;
+            };
+            if old_path.exists() {
+                if let Some(parent) = new_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::copy(&old_path, &new_path).is_ok() {
+                    break;
+                }
             }
-            let _ = std::fs::copy(&old_path, &new_path);
         }
     }
 
@@ -418,6 +446,14 @@ impl Settings {
                 font_size: self.progress_font_size.clamp(10, 20),
                 edge_margin: self.progress_edge_margin.min(30),
                 side_margin: self.progress_side_margin.min(30),
+            },
+            companion: CompanionSettings {
+                mode: CompanionMode::from_stable_str(&self.companion_mode),
+                keep_cover: self.companion_keep_cover,
+                module_scale: if self.companion_module_scale == 3 { 3 } else { 4 },
+                compact_style: CompactStyle::from_stable_str(&self.companion_compact_style),
+                min_width: self.companion_min_width.min(4096),
+                min_height: self.companion_min_height.min(4096),
             },
         }
     }
@@ -719,5 +755,46 @@ mod tests {
         assert_eq!(cs.progress.font_size, 20);
         assert_eq!(cs.progress.edge_margin, 30);
         assert_eq!(cs.progress.side_margin, 30);
+    }
+
+    #[test]
+    fn companion_defaults_old_file_and_roundtrip() {
+        // Old-format file (no companion fields): Off with spec defaults.
+        let s: Settings = serde_json::from_str(r#"{"font_size":20}"#).unwrap();
+        assert_eq!(s.companion_mode, "off");
+        assert!(s.companion_keep_cover);
+        assert_eq!(s.companion_module_scale, 4);
+        assert_eq!(s.companion_compact_style, "minimal_card");
+        assert_eq!((s.companion_min_width, s.companion_min_height), (160, 120));
+        let cs = s.to_convert_settings();
+        assert_eq!(cs.companion, CompanionSettings::default());
+
+        // Changed values roundtrip and map (with clamping/fallbacks).
+        let mut s = Settings::default();
+        s.companion_mode = "code_only_compact".to_string();
+        s.companion_keep_cover = false;
+        s.companion_module_scale = 3;
+        s.companion_compact_style = "bare_square".to_string();
+        s.companion_min_width = 200;
+        s.companion_min_height = 200;
+        let text = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, s);
+        let cs = back.to_convert_settings();
+        assert_eq!(cs.companion.mode, CompanionMode::CodeOnlyCompact);
+        assert!(!cs.companion.keep_cover);
+        assert_eq!(cs.companion.scale(), 3);
+        assert_eq!(cs.companion.compact_style, CompactStyle::BareSquare);
+        assert_eq!((cs.companion.min_width, cs.companion.min_height), (200, 200));
+
+        // Unknown strings / scale values fall back to defaults.
+        let mut s = Settings::default();
+        s.companion_mode = "banana".to_string();
+        s.companion_module_scale = 7;
+        s.companion_compact_style = "banana".to_string();
+        let cs = s.to_convert_settings();
+        assert_eq!(cs.companion.mode, CompanionMode::Off);
+        assert_eq!(cs.companion.scale(), 4);
+        assert_eq!(cs.companion.compact_style, CompactStyle::MinimalCard);
     }
 }

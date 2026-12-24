@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- DataMatrix-like finder pattern: solid L borders + scattered modules. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:fillColor="#FFFFFF" android:pathData="M28,28 L36,28 L36,80 L80,80 L80,72 L36,72 L36,36 L28,36 Z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M44,44 h8 v8 h-8 Z M58,44 h8 v8 h-8 Z M52,52 h8 v8 h-8 Z M66,58 h8 v8 h-8 Z M44,66 h8 v8 h-8 Z M58,74 h8 v6 h-8 Z" />
+</vector>

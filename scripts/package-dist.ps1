@@ -28,11 +28,11 @@
 .EXAMPLE
     .\scripts\package-dist.ps1
 .EXAMPLE
-    .\scripts\package-dist.ps1 -Exe target\release\xtc-converter.exe -DistDir dist\xtc-converter-win64 -Msys2Bin C:\msys64\mingw64\bin
+    .\scripts\package-dist.ps1 -Exe target\release\xtcnator.exe -DistDir dist\xtcnator-win64 -Msys2Bin C:\msys64\mingw64\bin
 #>
 param(
-    [string]$Exe = "target\release\xtc-converter.exe",
-    [string]$DistDir = "dist\xtc-converter-win64",
+    [string]$Exe = "target\release\xtcnator.exe",
+    [string]$DistDir = "dist\xtcnator-win64",
     [string]$Msys2Bin = "C:\msys64\mingw64\bin"
 )
 
