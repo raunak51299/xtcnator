@@ -692,16 +692,10 @@ impl State {
                 return cat.clone();
             }
         }
+        // Cache even an empty catalog (Some with no images):
+        // rescanning on every Apply would be wasted work.
         let cat = match crate::companion::scan_epub(source, settings) {
-            Ok(c) => {
-                if c.images.is_empty() {
-                    // Still cache (Some with no images): rescanning on
-                    // every Apply would be wasted work.
-                    Some(c)
-                } else {
-                    Some(c)
-                }
-            }
+            Ok(c) => Some(c),
             Err(e) => {
                 eprintln!(
                     "warning: companion catalog scan failed for {}: {e:#}",
@@ -748,6 +742,19 @@ impl State {
                 if let Some(prep) = &self.prepared {
                     desired_path = prep.path().to_path_buf();
                     desired_prepared = true;
+                }
+            }
+            // Hostile-EPUB preflight BEFORE any scan/prepare reads:
+            // Engine::open validates too, but scan_epub/prepare run
+            // first on this path and must not decompress unbounded.
+            if !desired_prepared && self.prepared_failed_key.as_ref() != Some(&key) {
+                if let Err(e) = crate::engine::validate_epub_archive(&source) {
+                    eprintln!(
+                        "warning: companion preflight failed for {}: {e:#} \
+                         (skipping prepared EPUB)",
+                        source.display()
+                    );
+                    self.prepared_failed_key = Some(key.clone());
                 }
             }
             if !desired_prepared && self.prepared_failed_key.as_ref() != Some(&key) {
@@ -2093,8 +2100,14 @@ fn do_export_all(
 /// with no previous book, or when the previous book can no longer be
 /// opened, the worker state is cleared — the last batch book is
 /// NEVER left live, where a later `Apply` would silently convert or
-/// export it under the previewed book's identity. No-op only when
-/// the previewed book is still current with a completed snapshot.
+/// export it under the previewed book's identity. The restore is
+/// UNCONDITIONAL (no early return when the previewed book is also the
+/// last batch file): the batch snapshot in `state.completed` was
+/// converted with the batch settings and must be replaced by the
+/// previewed book's own snapshot even when the path matches. The
+/// reopened engine is fresh, so the next Apply's ensure/apply path
+/// re-applies the previewed settings (layout cache starts empty)
+/// before paginating.
 fn restore_previous_book(
     state: &mut State,
     prev_path: &Option<PathBuf>,
@@ -2104,9 +2117,6 @@ fn restore_previous_book(
         state.clear_book();
         return;
     };
-    if state.current_path.as_deref() == Some(prev.as_path()) && state.completed.is_some() {
-        return;
-    }
     if let Some(assets) = state.assets.as_ref() {
         if let Ok(engine) = Engine::open(prev, assets) {
             state.engine = Some(engine);
@@ -3015,6 +3025,63 @@ mod tests {
                 "companion-book.xtcimg".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn export_all_restores_previewed_book_snapshot() {
+        // Regression: when the previewed book is also the LAST file in
+        // an ExportAll (with different settings), restore must put the
+        // original preview snapshot back — a following single Export
+        // must still produce the previewed book's 1-bit container.
+        let w = WorkerHandle::spawn();
+        w.send(Command::Apply(ConvertSettings::default())); // 1-bit preview
+        w.send(Command::Open(PathBuf::from("tests/fixtures/mini.epub")));
+        let first = collect_until_dones(&w, 2, Duration::from_secs(60));
+        let preview_pages = paginated_count(&first).expect("preview paginates");
+
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("all.zip");
+        let mut batch = ConvertSettings::default();
+        batch.quality = Quality::TwoBit;
+        w.send(Command::ExportAll {
+            files: vec![PathBuf::from("tests/fixtures/mini.epub")],
+            zip_path: zip_path.clone(),
+            compress: false,
+            settings: batch,
+        });
+        let events = collect_until(&w, Duration::from_secs(120), |e| {
+            matches!(e, Event::ExportAllFinished { .. } | Event::Error(_))
+        });
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::ExportAllFinished { succeeded: 1, .. })),
+            "{events:?}"
+        );
+
+        let dest = dir.path().join("single.xtc");
+        w.send(Command::Export {
+            path: dest.clone(),
+            title_override: None,
+            author_override: None,
+        });
+        let events = collect_until(&w, Duration::from_secs(60), |e| {
+            matches!(e, Event::Exported(_) | Event::Error(_))
+        });
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Exported(p) if *p == dest)),
+            "{events:?}"
+        );
+        let bytes = std::fs::read(&dest).unwrap();
+        assert!(
+            bytes.starts_with(b"XTC\0"),
+            "single export after ExportAll must be the previewed 1-bit book, got {:?}",
+            &bytes[..4]
+        );
+        let exported_pages = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+        assert_eq!(exported_pages, preview_pages);
     }
 
     #[test]

@@ -180,7 +180,7 @@ pub struct Rect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageRectInfo {
     pub rect: Rect,
-    /// Authored (percent-decoded) `src`/`href`, relative to its document.
+    /// Raw authored `src`/`href` (percent-decoding is done in Rust).
     pub src: String,
     pub alt: String,
 }
@@ -347,6 +347,11 @@ impl Engine {
 
     /// Resize the rendering surface to `device`.
     pub fn set_device(&mut self, device: Device) {
+        // Direct set_* calls bypass apply_layout's key tracking:
+        // invalidate the cache so a later apply_layout cannot skip
+        // needed FFI calls or reuse a stale page count.
+        self.applied_layout = None;
+        self.cached_pages = None;
         unsafe {
             xtc_book_set_screen(
                 self.book,
@@ -369,6 +374,8 @@ impl Engine {
     /// NUL falls back to "" (Default / no language) because this
     /// method cannot return an error.
     pub fn set_typography(&mut self, t: &Typography) {
+        self.applied_layout = None;
+        self.cached_pages = None;
         let face = CString::new(t.font_face.as_str()).unwrap_or_default();
         let hyph = match &t.hyph_language_override {
             Some(lang) => CString::new(lang.as_str()).unwrap_or_default(),
@@ -405,6 +412,8 @@ impl Engine {
     /// run, before pagination). Repaginate after changing it —
     /// hinting can affect glyph metrics.
     pub fn set_rendering(&mut self, font_antialiasing: i32, font_hinting: i32) {
+        self.applied_layout = None;
+        self.cached_pages = None;
         unsafe {
             xtc_book_set_rendering(self.book, font_antialiasing, font_hinting);
         }
@@ -497,7 +506,6 @@ impl Engine {
     /// pages return an empty vector. Note CSS background images are
     /// not <img> elements and are not reported (they are drawn as
     /// node backgrounds, not image nodes).
-    #[allow(dead_code)] // legacy rects-only API; production uses image_rects_ex
     pub fn image_rects(&mut self, index: usize) -> Vec<Rect> {
         let Ok(page) = i32::try_from(index) else {
             return Vec::new();
@@ -513,7 +521,7 @@ impl Engine {
     }
 
     /// Like [`Engine::image_rects`], but each rect carries the node's
-    /// authored `src` (percent-decoded, relative to its document) and
+    /// authored `src` (raw, relative to its document) and
     /// alt/figcaption text. The generated cover page reports empty
     /// strings. Capacity is higher than the legacy call (256/page); the
     /// strings are truncated to the stride limits (512/256 bytes).
@@ -626,13 +634,13 @@ impl Drop for Engine {
 /// Hostile-EPUB containment limits for the preflight in
 /// [`validate_epub_archive`]. Generous-but-bounded: a legit large
 /// illustrated EPUB is far below all three.
-const MAX_EPUB_ENTRIES: usize = 20_000;
-const MAX_EPUB_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_EPUB_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const MAX_EPUB_ENTRIES: usize = 20_000;
+pub(crate) const MAX_EPUB_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_EPUB_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Preflight `epub` against [`MAX_EPUB_ENTRIES`] /
 /// [`MAX_EPUB_ENTRY_BYTES`] / [`MAX_EPUB_TOTAL_BYTES`].
-fn validate_epub_archive(epub: &Path) -> Result<()> {
+pub(crate) fn validate_epub_archive(epub: &Path) -> Result<()> {
     validate_epub_archive_with_limits(
         epub,
         MAX_EPUB_ENTRIES,

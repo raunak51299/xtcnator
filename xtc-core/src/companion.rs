@@ -151,7 +151,9 @@ pub fn css_px_for_device(device_px: i32, dpi: u16) -> i32 {
         return device_px;
     }
     let dpi = i32::from(dpi);
-    ((device_px * 96) + dpi / 2) / dpi
+    // Ceiling: never round a target size DOWN (e.g. a 58px badge must
+    // not become 57.3 device px after crengine's dpi/96 scaling).
+    ((device_px * 96) + dpi - 1) / dpi
 }
 
 /// Layout-box height (px) crengine reserves for a compacted image.
@@ -436,7 +438,23 @@ pub fn stamp_overlay(
 /// (with `...`) to `max_chars` characters. Empty alt → just the IMG line.
 pub fn card_label_lines(image_id: u32, alt: &str, max_chars: usize) -> Vec<String> {
     let mut lines = vec![format!("IMG {:02}", image_id)];
-    let clean = alt.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Normalize common typographic punctuation to ASCII for the bitmap font.
+    let normalized: String = alt
+        .chars()
+        .map(|c| match c {
+            '’' | '‘' => '\'',
+            '“' | '”' => '"',
+            '—' | '–' => '-',
+            other => other,
+        })
+        .collect();
+    let clean = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Mostly unsupported non-ASCII (e.g. CJK) would render as a row of
+    // '?' glyphs: omit the caption line entirely in that case.
+    let non_ascii = clean.chars().filter(|c| !c.is_ascii()).count();
+    if non_ascii * 2 > clean.chars().count() {
+        return lines;
+    }
     // Boilerplate alt text ("image", a bare filename, ...) carries no
     // information beyond the IMG number — showing it adds noise, not
     // context, under the code on commercial EPUBs.
@@ -745,8 +763,8 @@ mod tests {
         // must be written as 31 CSS px so crengine's dpi/96 scaling
         // lands back at ~70 device px).
         assert_eq!(css_px_for_device(70, 220), 31);
-        assert_eq!(css_px_for_device(62, 220), 27);
-        assert_eq!(css_px_for_device(58, 220), 25);
+        assert_eq!(css_px_for_device(62, 220), 28);
+        assert_eq!(css_px_for_device(58, 220), 26);
         assert_eq!(css_px_for_device(70, 212), 32);
         assert_eq!(css_px_for_device(70, 96), 70);
         assert_eq!(css_px_for_device(70, 0), 70);
@@ -1048,6 +1066,16 @@ mod tests {
         assert_eq!(
             card_label_lines(7, "  a   red  fox ", 20),
             vec!["IMG 07".to_string(), "A RED FOX".to_string()]
+        );
+        // Typographic punctuation is normalized to ASCII for the bitmap font.
+        assert_eq!(
+            card_label_lines(9, "l’homme — “test” – ok", 30),
+            vec!["IMG 09".to_string(), "L'HOMME - \"TEST\" - OK".to_string()]
+        );
+        // Mostly unsupported non-ASCII alt: second line omitted entirely.
+        assert_eq!(
+            card_label_lines(3, "这是一个中文标题", 30),
+            vec!["IMG 03".to_string()]
         );
         // Generic boilerplate alts and bare filenames show no second line.
         for generic in ["image", "Image", "IMG", "photo", "f002a.jpg", "diagram.PNG"] {

@@ -1312,7 +1312,25 @@ impl App {
             .width_range(200.0..=400.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("Settings");
+                    // Header row: Reset lives here (right-aligned), not
+                    // at the bottom of the Progress Bar section, so it
+                    // can't be mistaken for a progress-bar reset.
+                    ui.horizontal(|ui| {
+                        ui.heading("Settings");
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .button("Reset all")
+                                    .on_hover_text("Reset all settings to defaults")
+                                    .clicked()
+                                {
+                                    // Destructive: arm the confirm dialog.
+                                    self.confirm_reset = true;
+                                }
+                            },
+                        );
+                    });
                     ui.separator();
 
                     // ---- Files group (multi-file list) ----
@@ -1375,27 +1393,29 @@ impl App {
                                 });
                             });
                         }
-                        if ui
-                            .add_enabled(can_act, egui::Button::new("Clear all"))
-                            .clicked()
-                        {
-                            clear_all = true;
-                        }
-                        // Batch-export every loaded file to one ZIP
-                        // (quiet conversions; per-book failures are
-                        // reported in the finished status).
-                        let export_all_resp = ui.add_enabled(
-                            can_batch,
-                            egui::Button::new("Export All (.zip)"),
-                        );
-                        if !can_batch {
-                            export_all_resp.clone().on_disabled_hover_text(
-                                "Load at least one EPUB and finish the current conversion first",
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(can_act, egui::Button::new("Clear all"))
+                                .clicked()
+                            {
+                                clear_all = true;
+                            }
+                            // Batch-export every loaded file to one ZIP
+                            // (quiet conversions; per-book failures are
+                            // reported in the finished status).
+                            let export_all_resp = ui.add_enabled(
+                                can_batch,
+                                egui::Button::new("Export All (.zip)"),
                             );
-                        }
-                        if export_all_resp.clicked() {
-                            export_all = true;
-                        }
+                            if !can_batch {
+                                export_all_resp.clone().on_disabled_hover_text(
+                                    "Load at least one EPUB and finish the current conversion first",
+                                );
+                            }
+                            if export_all_resp.clicked() {
+                                export_all = true;
+                            }
+                        });
                     }
                     if let Some(i) = switch_to {
                         self.switch_to_file(i);
@@ -1594,10 +1614,19 @@ impl App {
 
                     ui.separator();
 
-                    // ---- Hyphenation group ----
-                    ui.label(egui::RichText::new("Hyphenation").strong());
-
+                    // ---- Hyphenation group (collapsible, collapsed by default) ----
                     let before = self.settings.typography.hyph_mode;
+                    let hyph_status = match before {
+                        HyphMode::Off => "Off",
+                        HyphMode::Dictionary => "Dictionary",
+                        HyphMode::Algorithmic => "Algorithmic",
+                    };
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new(format!("Hyphenation ({hyph_status})")).strong(),
+                    )
+                    .id_salt("hyphenation")
+                    .default_open(false)
+                    .show(ui, |ui| {
                     let shown = HYPH_MODES
                         .iter()
                         .find(|(_, v)| *v == before)
@@ -1659,6 +1688,7 @@ impl App {
                     if self.settings.typography.hyph_language_override != before_lang {
                         self.mark_dirty();
                     }
+                    });
 
                     ui.separator();
 
@@ -1697,6 +1727,31 @@ impl App {
                         self.mark_dirty();
                     }
 
+                    // Dark Mode (Negative): post-render pixel invert
+                    // in the worker. Marked dirty like typography so
+                    // preview + export stay in sync (a rerun re-encodes
+                    // every page; no repagination semantics change).
+                    if ui
+                        .checkbox(&mut self.settings.negative, "Dark Mode (Negative)")
+                        .changed()
+                    {
+                        self.mark_dirty();
+                    }
+
+                    // Export-only option (no rerun needed): handled at
+                    // export time, so it deliberately does not mark dirty
+                    // (but it is persisted like everything else). XTCZ is
+                    // stock-firmware only: CrossPoint reads .xtc/.xtch
+                    // but has no XTZ4/LZ4 support — hence label + hover.
+                    let compress_resp = ui
+                        .checkbox(&mut self.compress, "Compress (XTCZ, stock fw only)")
+                        .on_hover_text(
+                            "CrossPoint cannot read .xtcz files — this is for stock Xteink firmware 5.1.6+ only. Leave off for CrossPoint.",
+                        );
+                    if compress_resp.changed() {
+                        self.mark_persist_dirty();
+                    }
+
                     // Companion Image Code: optional DataMatrix stamps
                     // linking to full-color originals in a `.xtcimg`
                     // sidecar (written on export only). Sub-options are
@@ -1705,10 +1760,21 @@ impl App {
                     // reruns: Overlay re-renders from the layout cache,
                     // CodeOnly re-paginates the prepared EPUB.
                     ui.separator();
-                    ui.label(
-                        egui::RichText::new("Companion Image Code (.xtcimg)").strong(),
-                    );
                     let before_companion = self.settings.companion;
+                    let companion_status = match self.settings.companion.mode {
+                        xtc_core::companion::CompanionMode::Off => "Off",
+                        xtc_core::companion::CompanionMode::OverlayOnImage => "Overlay",
+                        xtc_core::companion::CompanionMode::CodeOnlyCompact => "Code only",
+                    };
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new(format!(
+                            "Companion Image Code (.xtcimg) ({companion_status})"
+                        ))
+                        .strong(),
+                    )
+                    .id_salt("companion-image-code")
+                    .default_open(self.settings.companion.mode.is_enabled())
+                    .show(ui, |ui| {
                     let shown_mode = match self.settings.companion.mode {
                         xtc_core::companion::CompanionMode::Off => "Off",
                         xtc_core::companion::CompanionMode::OverlayOnImage => {
@@ -1718,7 +1784,7 @@ impl App {
                             "Code only (compact)"
                         }
                     };
-                    egui::ComboBox::from_label("Companion images")
+                    egui::ComboBox::from_label("Mode")
                         .selected_text(shown_mode)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(
@@ -1786,28 +1852,26 @@ impl App {
                                     );
                                 });
                         }
-                        let mut min_w = f32::from(self.settings.companion.min_width);
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut min_w, 40.0..=400.0)
-                                    .text("Min image width")
-                                    .suffix(" px"),
-                            )
-                            .changed()
-                        {
-                            self.settings.companion.min_width = min_w.round() as u16;
-                        }
-                        let mut min_h = f32::from(self.settings.companion.min_height);
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut min_h, 40.0..=400.0)
-                                    .text("Min image height")
-                                    .suffix(" px"),
-                            )
-                            .changed()
-                        {
-                            self.settings.companion.min_height = min_h.round() as u16;
-                        }
+                        // Compact min-size row (same 40..400 bounds as the
+                        // old sliders; dirty-marking via the section-level
+                        // before_companion compare below).
+                        ui.horizontal(|ui| {
+                            ui.label("Min size:");
+                            ui.add(
+                                egui::DragValue::new(
+                                    &mut self.settings.companion.min_width,
+                                )
+                                .range(40..=400),
+                            );
+                            ui.label("×");
+                            ui.add(
+                                egui::DragValue::new(
+                                    &mut self.settings.companion.min_height,
+                                )
+                                .range(40..=400),
+                            );
+                            ui.label("px");
+                        });
                         if self.settings.companion.scale() == 3 {
                             ui.label(
                                 egui::RichText::new(
@@ -1827,33 +1891,9 @@ impl App {
                             .weak(),
                         );
                     }
+                    });
                     if self.settings.companion != before_companion {
                         self.mark_dirty();
-                    }
-
-                    // Dark Mode (Negative): post-render pixel invert
-                    // in the worker. Marked dirty like typography so
-                    // preview + export stay in sync (a rerun re-encodes
-                    // every page; no repagination semantics change).
-                    if ui
-                        .checkbox(&mut self.settings.negative, "Dark Mode (Negative)")
-                        .changed()
-                    {
-                        self.mark_dirty();
-                    }
-
-                    // Export-only option (no rerun needed): handled at
-                    // export time, so it deliberately does not mark dirty
-                    // (but it is persisted like everything else). XTCZ is
-                    // stock-firmware only: CrossPoint reads .xtc/.xtch
-                    // but has no XTZ4/LZ4 support — hence label + hover.
-                    let compress_resp = ui
-                        .checkbox(&mut self.compress, "Compress (XTCZ, stock fw only)")
-                        .on_hover_text(
-                            "CrossPoint cannot read .xtcz files — this is for stock Xteink firmware 5.1.6+ only. Leave off for CrossPoint.",
-                        );
-                    if compress_resp.changed() {
-                        self.mark_persist_dirty();
                     }
 
                     ui.separator();
@@ -1864,8 +1904,20 @@ impl App {
                     // drawn per page and reserving its margin
                     // repaginates). Sub-controls are greyed out
                     // while Enabled is off.
-                    ui.label(egui::RichText::new("Progress Bar").strong());
                     let before_progress = self.settings.progress.clone();
+                    let progress_status = if !self.settings.progress.enabled {
+                        "Off"
+                    } else if self.settings.progress.top_position {
+                        "Top"
+                    } else {
+                        "Bottom"
+                    };
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new(format!("Progress Bar ({progress_status})")).strong(),
+                    )
+                    .id_salt("progress-bar")
+                    .default_open(false)
+                    .show(ui, |ui| {
                     ui.checkbox(&mut self.settings.progress.enabled, "Enabled");
                     let progress_enabled = self.settings.progress.enabled;
                     let progress = &mut self.settings.progress;
@@ -1881,94 +1933,114 @@ impl App {
                             &mut progress.hide_on_cover,
                             "Full-bleed cover (no bar/margins)",
                         );
-                        ui.label("Progress Line");
-                        ui.checkbox(&mut progress.show_book_line, "Book");
-                        ui.checkbox(&mut progress.show_chapter_marks, "Chapter Marks");
-                        ui.checkbox(&mut progress.show_chapter_progress, "Chapter");
-                        ui.checkbox(&mut progress.full_width, "Full Width");
+                        ui.label("Progress line");
+                        egui::Grid::new("progress_line_checks")
+                            .num_columns(2)
+                            .spacing([12.0, 2.0])
+                            .show(ui, |ui| {
+                                ui.checkbox(&mut progress.show_book_line, "Book");
+                                ui.checkbox(&mut progress.show_chapter_marks, "Chapter marks");
+                                ui.end_row();
+                                ui.checkbox(&mut progress.show_chapter_progress, "Chapter");
+                                ui.checkbox(&mut progress.full_width, "Full width");
+                                ui.end_row();
+                            });
                         ui.label("Text");
-                        ui.checkbox(&mut progress.show_page_info, "Page (X/Y)");
-                        ui.checkbox(&mut progress.show_book_percent, "Book %");
-                        ui.checkbox(&mut progress.show_chapter_page, "Chapter (X/Y)");
-                        ui.checkbox(&mut progress.show_chapter_percent, "Chapter %");
+                        egui::Grid::new("progress_text_checks")
+                            .num_columns(2)
+                            .spacing([12.0, 2.0])
+                            .show(ui, |ui| {
+                                ui.checkbox(&mut progress.show_page_info, "Page (X/Y)");
+                                ui.checkbox(&mut progress.show_book_percent, "Book %");
+                                ui.end_row();
+                                ui.checkbox(&mut progress.show_chapter_page, "Chapter (X/Y)");
+                                ui.checkbox(&mut progress.show_chapter_percent, "Chapter %");
+                                ui.end_row();
+                            });
                         let mut font_size = f32::from(progress.font_size);
                         if ui
                             .add(
                                 egui::Slider::new(&mut font_size, 10.0..=20.0)
-                                    .text("Font Size"),
+                                    .text("Font size"),
                             )
                             .changed()
                         {
                             progress.font_size = font_size.round() as u16;
                         }
                         let mut edge_margin = f32::from(progress.edge_margin);
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut edge_margin, 0.0..=30.0)
-                                    .text("Edge Margin (top/bottom)"),
-                            )
-                            .changed()
-                        {
+                        let edge_resp = ui.add(
+                            egui::Slider::new(&mut edge_margin, 0.0..=30.0)
+                                .text("Edge margin"),
+                        );
+                        edge_resp.clone().on_hover_text("Top/bottom edge gap");
+                        if edge_resp.changed() {
                             progress.edge_margin = edge_margin.round() as u16;
                         }
                         let mut side_margin = f32::from(progress.side_margin);
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut side_margin, 0.0..=30.0)
-                                    .text("Side Margin (left/right)"),
-                            )
-                            .changed()
-                        {
+                        let side_resp = ui.add(
+                            egui::Slider::new(&mut side_margin, 0.0..=30.0)
+                                .text("Side margin"),
+                        );
+                        side_resp.clone().on_hover_text("Left/right extra inset");
+                        if side_resp.changed() {
                             progress.side_margin = side_margin.round() as u16;
                         }
+                    });
                     });
                     if self.settings.progress != before_progress {
                         self.mark_dirty();
                     }
 
-                    if ui.button("Reset settings").clicked() {
-                        // Destructive: arm the confirm dialog.
-                        self.confirm_reset = true;
-                    }
+                    ui.separator();
 
-                    if let Some(meta) = &self.metadata {
-                        let full = format!("Book: {} — {}", meta.title, meta.author);
-                        ui.label(elide_filename(&full, 36)).on_hover_text(full);
-                    }
-                    let title_hint = self
-                        .metadata
-                        .as_ref()
-                        .map(|m| m.title.as_str())
-                        .unwrap_or("Book title");
-                    ui.label("Title");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.title_buffer)
-                            .hint_text(title_hint)
-                            .desired_width(f32::INFINITY),
-                    );
-                    let author_hint = self
-                        .metadata
-                        .as_ref()
-                        .map(|m| m.author.as_str())
-                        .unwrap_or("Author");
-                    ui.label("Author");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.author_buffer)
-                            .hint_text(author_hint)
-                            .desired_width(f32::INFINITY),
-                    );
+                    egui::CollapsingHeader::new(egui::RichText::new("Metadata").strong())
+                        .id_salt("metadata")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            // Visible outline for unfocused inputs against
+                            // the light-grey sidebar background.
+                            ui.visuals_mut().widgets.inactive.bg_stroke =
+                                egui::Stroke::new(1.0, egui::Color32::from_gray(170));
+                            let title_hint = self
+                                .metadata
+                                .as_ref()
+                                .map(|m| m.title.as_str())
+                                .unwrap_or("Book title");
+                            ui.label("Title");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.title_buffer)
+                                    .hint_text(title_hint)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            let author_hint = self
+                                .metadata
+                                .as_ref()
+                                .map(|m| m.author.as_str())
+                                .unwrap_or("Author");
+                            ui.label("Author");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.author_buffer)
+                                    .hint_text(author_hint)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
 
                     if !self.toc.is_empty() {
                         ui.separator();
-                        ui.heading("Contents");
                         let count = self.display_page_count();
+                        let mut jump_to: Option<usize> = None;
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new("Contents").strong(),
+                        )
+                        .id_salt("contents")
+                        .default_open(true)
+                        .show(ui, |ui| {
                         // Need owned data: the closure borrows self mutably.
                         let toc: Vec<(String, usize, u8)> = self
                             .toc
                             .iter()
                             .map(|c| (c.title.clone(), c.start_page as usize, c.depth))
                             .collect();
-                        let mut jump_to: Option<usize> = None;
                         egui::ScrollArea::vertical()
                             .max_height(160.0)
                             .id_salt("toc")
@@ -1993,6 +2065,7 @@ impl App {
                                     });
                                 }
                             });
+                        });
                         if let Some(page) = jump_to {
                             self.goto_page(page);
                         }

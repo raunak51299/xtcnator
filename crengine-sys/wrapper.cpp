@@ -368,7 +368,7 @@ struct CollectedPageImage {
 //   extended=false (legacy xtc_book_image_rects): plain range walk,
 //     rect-only dedup, no identity capture — byte-identical to the
 //     pre-_ex behavior (used for dithering when companion is Off).
-//   extended=true (_ex): boundary-node expansion + content-bottom
+//   extended=true (_ex): boundary-node expansion + page-slice
 //     filter (below), identity capture, (rect,src) dedup.
 std::vector<CollectedPageImage> collectPageImages(XtcBookImpl* b, int page_index, bool extended) {
     std::vector<CollectedPageImage> found;
@@ -452,12 +452,8 @@ std::vector<CollectedPageImage> collectPageImages(XtcBookImpl* b, int page_index
         }
         // Membership in the ORIGINAL range decides which collected
         // images are boundary additions (see above): those are only
-        // kept when their mapped rect ends above the content bottom
-        // (page height minus the bottom margin). An image crengine
-        // pushed to the next page because it crosses the content
-        // bottom (e.g. Sapiens map_1 on the preceding text page) is
-        // also a boundary addition by flow position, and must not be
-        // reported here; one that fits (f003) is rendered on this page.
+        // kept when their document-space top lies inside this page's
+        // slice (per-image filter below).
         ImageRectCollector orig_collector;
         orig_collector.collect_identity = extended;
         if (extended) {
@@ -467,7 +463,6 @@ std::vector<CollectedPageImage> collectPageImages(XtcBookImpl* b, int page_index
         collector.collect_identity = extended;
         walk_range->forEach(&collector);
         lvRect margins = b->view->getPageMargins();
-        const int content_bottom = b->height - margins.bottom;
         for (const CollectedImage& ci : collector.images) {
             const lvRect& drc = ci.rect;
             lvPoint tl(drc.left, drc.top);
@@ -501,7 +496,18 @@ std::vector<CollectedPageImage> collectPageImages(XtcBookImpl* b, int page_index
                     }
                 }
             }
-            if (extended && boundary_only && ry + rh > content_bottom + 2) {
+            // Boundary-only images (added by the end expansion above):
+            // keep only when their document-space top lies inside this
+            // page's slice [page->start, page->start + page->height).
+            // Pages are contiguous slices, so an image crengine pushed
+            // to the next page starts at or after this slice's end
+            // (measured on Sapiens: map_1 drc.top 29010 == slice end
+            // 28466+544 on p39 -> dropped; f003 drc.top 32135 <
+            // 31910+739 on p44 -> kept). This replaces the earlier
+            // content-bottom (margins.bottom) heuristic, which breaks
+            // for full-bleed/zero-margin pages.
+            if (extended && boundary_only &&
+                drc.top >= page->start + page->height) {
                 continue;
             }
             XtcRect rect{rx, ry, rw, rh};

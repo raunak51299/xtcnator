@@ -28,7 +28,7 @@ import java.io.Closeable
 sealed interface Screen {
     data object Scanner : Screen
     data object Library : Screen
-    data class Gallery(val book: IndexedBook) : Screen
+    data class Gallery(val book: IndexedBook, val fromLibrary: Boolean) : Screen
     data class Viewer(val book: IndexedBook, val imageId: Int) : Screen
 }
 
@@ -80,10 +80,16 @@ class XtcAppState(context: Context) {
     }
 
     /** Index one file opened externally (VIEW intent / picker). */
-    suspend fun addSingleFile(uri: Uri): IndexedBook? = withContext(Dispatchers.IO) {
-        val resolver = appContext.contentResolver
-        val info = SafLibrary.queryInfo(resolver, uri) ?: return@withContext null
-        val (manifest, _) = readManifestFrom(uri) ?: return@withContext null
+    suspend fun addSingleFile(uri: Uri): IndexedBook? {
+        // I/O only on Dispatchers.IO; state merge back on the caller's
+        // (main) dispatcher so Compose snapshot writes stay on-main.
+        val loaded = withContext(Dispatchers.IO) {
+            val resolver = appContext.contentResolver
+            val info = SafLibrary.queryInfo(resolver, uri) ?: return@withContext null
+            val (manifest, _) = readManifestFrom(uri) ?: return@withContext null
+            info to manifest
+        } ?: return null
+        val (info, manifest) = loaded
         val book = IndexedBook(
             bookId = manifest.book_id,
             title = manifest.title,
@@ -97,7 +103,7 @@ class XtcAppState(context: Context) {
         val merged = LibraryIndexLogic.markDuplicates(books.filter { it.uri != uri.toString() } + book)
         books = merged
         byBookId = LibraryIndexLogic.winnersByBookId(merged)
-        merged.firstOrNull { it.uri == uri.toString() }
+        return merged.firstOrNull { it.uri == uri.toString() }
     }
 
     private fun buildIndex(tree: Uri): List<com.xtc.imageviewer.data.IndexedBook> {
@@ -234,25 +240,36 @@ fun XtcApp(intentUri: Uri?) {
             state = state,
             onBack = { screen = Screen.Scanner },
             onChangeFolder = { folderLauncher.launch(null) },
-            onOpenBook = { book -> screen = Screen.Gallery(book) },
+            onOpenBook = { book -> screen = Screen.Gallery(book, fromLibrary = true) },
         )
         is Screen.Gallery -> GalleryScreen(
             book = current.book,
-            // System back from the gallery lands on the live scanner
-            // (capture mode), wherever the gallery was opened from.
-            onBack = { screen = Screen.Scanner },
+            // Back: to Library when opened from there, else to the
+            // live scanner (capture mode) when opened from the viewer.
+            onBack = {
+                screen = if (current.fromLibrary) Screen.Library else Screen.Scanner
+            },
             onOpenImage = { imageId ->
                 screen = Screen.Viewer(current.book, imageId)
             },
         )
         is Screen.Viewer -> {
-            BackHandler { screen = Screen.Scanner }
+            // Returning to the scanner restarts the 800ms cooldown for
+            // the code that opened this viewer, so the still-visible
+            // code on the e-ink screen does not instantly re-trigger.
+            val backToScanner: () -> Unit = {
+                state.recordOpened(
+                    current.book.bookId + current.imageId.toString().padStart(4, '0')
+                )
+                screen = Screen.Scanner
+            }
+            BackHandler { backToScanner() }
             ViewerScreen(
                 book = current.book,
                 initialImageId = current.imageId,
-                onBackToScanner = { screen = Screen.Scanner },
+                onBackToScanner = backToScanner,
                 onOpenGallery = {
-                    screen = Screen.Gallery(current.book)
+                    screen = Screen.Gallery(current.book, fromLibrary = false)
                 },
             )
         }

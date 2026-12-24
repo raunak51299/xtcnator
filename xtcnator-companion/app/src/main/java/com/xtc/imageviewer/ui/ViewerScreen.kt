@@ -4,9 +4,10 @@ import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.rememberTransformableState
-import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -39,11 +40,31 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import com.xtc.imageviewer.data.ImageLoader
 import com.xtc.imageviewer.data.IndexedBook
+
+/** Pinch zoom with hard limits: never below 1x, never above 6x. */
+internal fun pinchZoom(current: Float, zoomChange: Float): Float =
+    (current * zoomChange).coerceIn(1f, 6f)
+
+/**
+ * Clamp pan so the zoomed image always covers the container: at most
+ * half the overflow on each axis. At/below ~1x there is no pan.
+ */
+internal fun clampPanOffset(pan: Offset, zoom: Float, containerW: Int, containerH: Int): Offset {
+    if (zoom <= 1.05f) return Offset.Zero
+    val maxX = containerW * (zoom - 1f) / 2f
+    val maxY = containerH * (zoom - 1f) / 2f
+    return Offset(
+        pan.x.coerceIn(-maxX, maxX),
+        pan.y.coerceIn(-maxY, maxY),
+    )
+}
 
 /** Alt text worth showing under the image, or null for boilerplate ("image", filenames...). */
 private fun meaningfulAlt(alt: String?): String? {
@@ -80,14 +101,7 @@ fun ViewerScreen(
     val currentEntry = images[pagerState.currentPage]
     var zoom by remember(currentEntry.id) { mutableFloatStateOf(1f) }
     var pan by remember(currentEntry.id) { mutableStateOf(Offset.Zero) }
-    val transformState = rememberTransformableState { zoomChange, panChange, _ ->
-        zoom = (zoom * zoomChange).coerceIn(1f, 6f)
-        if (zoom <= 1.05f) {
-            pan = Offset.Zero
-        } else {
-            pan += panChange
-        }
-    }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
 
     // Warm adjacent pages in the LRU while the user reads this one.
     LaunchedEffect(pagerState.currentPage, book.uri) {
@@ -124,6 +138,7 @@ fun ViewerScreen(
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .fillMaxSize()
+                        .onSizeChanged { containerSize = it }
                         .then(
                             if (isCurrent) {
                                 Modifier
@@ -140,7 +155,55 @@ fun ViewerScreen(
                                             },
                                         )
                                     }
-                                    .transformable(transformState)
+                                    // Custom pinch/pan: two fingers always
+                                    // zoom (from 1x too); one finger pans
+                                    // only while zoomed. At 1x a single-
+                                    // finger drag is left UNCONSUMED so
+                                    // the HorizontalPager gets the swipe.
+                                    .pointerInput(entry.id) {
+                                        awaitEachGesture {
+                                            do {
+                                                val event = awaitPointerEvent()
+                                                val pressed =
+                                                    event.changes.filter { it.pressed }
+                                                when {
+                                                    pressed.size >= 2 -> {
+                                                        val zoomChange = event.calculateZoom()
+                                                        val panChange = event.calculatePan()
+                                                        if (zoomChange != 1f ||
+                                                            panChange != Offset.Zero
+                                                        ) {
+                                                            zoom = pinchZoom(zoom, zoomChange)
+                                                            pan = clampPanOffset(
+                                                                pan + panChange,
+                                                                zoom,
+                                                                containerSize.width,
+                                                                containerSize.height,
+                                                            )
+                                                            event.changes.forEach {
+                                                                it.consume()
+                                                            }
+                                                        }
+                                                    }
+                                                    pressed.size == 1 && zoom > 1.05f -> {
+                                                        val panChange = event.calculatePan()
+                                                        if (panChange != Offset.Zero) {
+                                                            pan = clampPanOffset(
+                                                                pan + panChange,
+                                                                zoom,
+                                                                containerSize.width,
+                                                                containerSize.height,
+                                                            )
+                                                            event.changes.forEach {
+                                                                it.consume()
+                                                            }
+                                                        }
+                                                    }
+                                                    else -> Unit // leave for pager
+                                                }
+                                            } while (event.changes.any { it.pressed })
+                                        }
+                                    }
                                     .graphicsLayer(
                                         scaleX = zoom,
                                         scaleY = zoom,

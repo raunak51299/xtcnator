@@ -6,10 +6,14 @@ import android.os.Build
 import android.os.SystemClock
 import android.util.Size
 import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.View
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.ResolutionSelector
@@ -74,6 +78,8 @@ import com.xtc.imageviewer.scan.CodeDetection
 import com.xtc.imageviewer.scan.ScannedPayload
 import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.math.hypot
 
 internal fun clampZoomRatio(value: Float, min: Float, max: Float): Float =
     value.coerceIn(min.coerceAtLeast(0.1f), max.coerceAtLeast(min))
@@ -106,16 +112,27 @@ fun ScannerScreen(
 
     var camera by remember { mutableStateOf<Camera?>(null) }
     var zoomStateValue by remember { mutableStateOf<androidx.camera.core.ZoomState?>(null) }
+    var zoomRatio by remember { mutableFloatStateOf(1.8f) }
+    var initialZoomApplied by remember { mutableStateOf(false) }
+    LaunchedEffect(camera) { initialZoomApplied = false }
     DisposableEffect(camera) {
         val info = camera?.cameraInfo
-        val observer = androidx.lifecycle.Observer<androidx.camera.core.ZoomState> {
-            zoomStateValue = it
+        val observer = androidx.lifecycle.Observer<androidx.camera.core.ZoomState> { zs ->
+            zoomStateValue = zs
+            // Apply the tuned 1.8x scan zoom only once the camera
+            // reports a real zoom range (value is often null/1x right
+            // after bindToLifecycle, which used to clamp us to 1.0x).
+            if (!initialZoomApplied && zs.maxZoomRatio > 1f) {
+                initialZoomApplied = true
+                val target = clampZoomRatio(1.8f, zs.minZoomRatio, zs.maxZoomRatio)
+                zoomRatio = target
+                camera?.cameraControl?.setZoomRatio(target)
+            }
         }
         info?.zoomState?.observe(lifecycleOwner, observer)
         onDispose { info?.zoomState?.removeObserver(observer) }
     }
     val zoomState = zoomStateValue
-    var zoomRatio by remember { mutableFloatStateOf(1.8f) }
     var torchEnabled by remember { mutableStateOf(false) }
     var showDebugSheet by remember { mutableStateOf(false) }
     var debugOverlay by remember { mutableStateOf(false) }
@@ -212,13 +229,8 @@ fun ScannerScreen(
                         analysis,
                     )
                     camera = cam
-                    // Default e-ink scan distance tuning (~20-25 cm).
-                    val zs = cam.cameraInfo.zoomState.value
-                    val initial = clampZoomRatio(
-                        1.8f, zs?.minZoomRatio ?: 1f, zs?.maxZoomRatio ?: 1f
-                    )
-                    zoomRatio = initial
-                    cam.cameraControl.setZoomRatio(initial)
+                    // Initial 1.8x zoom is applied by the zoomState
+                    // observer above once a real range is reported.
                 } catch (e: Exception) {
                     // No camera / provider failure: library stays usable.
                 }
@@ -229,6 +241,61 @@ fun ScannerScreen(
             provider?.unbindAll()
             camera = null
         }
+    }
+
+    // Pinch-to-zoom + tap-to-focus on the PreviewView surface.
+    // (PreviewView's built-in gestures only attach when bound through
+    // its own lifecycle helper; we bind via ProcessCameraProvider, so
+    // drive the same camera controls ourselves.)
+    val scaleDetector = remember {
+        ScaleGestureDetector(
+            context,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val current = zoomStateValue?.zoomRatio ?: zoomRatio
+                    setZoom(current * detector.scaleFactor)
+                    return true
+                }
+            },
+        )
+    }
+    DisposableEffect(camera) {
+        val cam = camera
+        var downX = 0f
+        var downY = 0f
+        var downAt = 0L
+        val listener = View.OnTouchListener { _, event ->
+            scaleDetector.onTouchEvent(event)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.x
+                    downY = event.y
+                    downAt = SystemClock.uptimeMillis()
+                }
+                MotionEvent.ACTION_UP -> {
+                    val dt = SystemClock.uptimeMillis() - downAt
+                    val dist = hypot(
+                        (event.x - downX).toDouble(),
+                        (event.y - downY).toDouble(),
+                    )
+                    if (!scaleDetector.isInProgress && dt < 250 && dist < 24.0) {
+                        cam?.cameraControl?.startFocusAndMetering(
+                            FocusMeteringAction.Builder(
+                                previewView.meteringPointFactory.createPoint(
+                                    event.x, event.y
+                                ),
+                                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE,
+                            )
+                                .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                .build()
+                        )
+                    }
+                }
+            }
+            true
+        }
+        if (cam != null) previewView.setOnTouchListener(listener)
+        onDispose { previewView.setOnTouchListener(null) }
     }
 
     DisposableEffect(Unit) {
@@ -248,9 +315,10 @@ fun ScannerScreen(
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         if (hasPermission) {
-            // PreviewView handles pinch-to-zoom and tap-to-focus natively
-            // (ZoomGestureDetector + metering factory); the zoom pills
-            // below drive the same camera zoom programmatically.
+            // Pinch/tap gestures are handled by the PreviewView touch
+            // listener above (bound via ProcessCameraProvider, so
+            // PreviewView's own gesture attachment is inactive); the
+            // zoom pills below drive the same camera zoom.
             AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
             // Debug bounding boxes (approximate preview-space mapping).
             if (debugOverlay && frameWidth > 0) {

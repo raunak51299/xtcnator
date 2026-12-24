@@ -197,7 +197,7 @@ fn percent_decode(s: &str) -> String {
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() + 0 && i + 2 <= bytes.len() - 1 {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
             let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
             if let Ok(v) = u8::from_str_radix(hex, 16) {
                 out.push(v);
@@ -368,12 +368,9 @@ fn strip_tags(s: &str) -> String {
 fn find_ci(haystack: &[u8], needle: &str, from: usize) -> Option<usize> {
     let needle = needle.as_bytes();
     if needle.is_empty() || haystack.len() < needle.len() || from > haystack.len() - needle.len() {
-        // Still allow an exact-fit search below via windows.
-        if needle.is_empty() || haystack.len() < needle.len() {
-            return None;
-        }
+        return None;
     }
-    let start = from.min(haystack.len().saturating_sub(needle.len()));
+    let start = from;
     // Naive search: documents are small and this runs per tag.
     let mut i = start;
     while i + needle.len() <= haystack.len() {
@@ -451,9 +448,21 @@ fn special_skip_end(bytes: &[u8], lt: usize) -> Option<usize> {
 }
 
 /// Find the next `<name` start-tag at/after `from`; returns its `<` index.
+/// Comments/CDATA/doctype/PIs are skipped (matching `collect_tags`).
 fn find_tag_start(bytes: &[u8], from: usize, name: &str) -> Option<usize> {
     let mut pos = from;
-    while let Some(lt) = bytes[pos..].iter().position(|b| *b == b'<').map(|p| p + pos) {
+    while pos < bytes.len() {
+        let Some(lt) = bytes[pos..]
+            .iter()
+            .position(|b| *b == b'<')
+            .map(|p| p + pos)
+        else {
+            return None;
+        };
+        if let Some(end) = special_skip_end(bytes, lt) {
+            pos = end;
+            continue;
+        }
         if tag_name_end(bytes, lt, name).is_some() {
             return Some(lt);
         }
@@ -734,13 +743,25 @@ pub(crate) fn scan_html_occurrences(html: &str, doc_path: &str) -> Vec<RawOccurr
                 alt,
             });
             pos = gt + 1;
-        } else if tag_name_end(bytes, lt, "svg").is_some() {
-            let close = find_ci(bytes, "</svg", lt);
-            let end = close
-                .and_then(|c| find_tag_end(bytes, c))
-                .map(|gt| gt + 1);
-            let Some(end) = end else {
+        } else if let Some(name_end) = tag_name_end(bytes, lt, "svg") {
+            let Some(gt) = find_tag_end(bytes, lt) else {
                 break;
+            };
+            if gt > lt && bytes[gt - 1] == b'/' {
+                // Self-closing <svg/>: no image inside; keep scanning.
+                pos = gt + 1;
+                continue;
+            }
+            let token = &html[lt + 1..name_end];
+            let close_needle = format!("</{token}");
+            let end = find_ci(bytes, &close_needle, gt + 1)
+                .and_then(|c| find_tag_end(bytes, c))
+                .map(|e| e + 1);
+            let Some(end) = end else {
+                // Unclosed <svg>: step over its opening tag and keep
+                // scanning the rest of the document (don't break).
+                pos = gt + 1;
+                continue;
             };
             let segment = &html[lt..end];
             // Count <image> start tags in the segment.
@@ -858,7 +879,7 @@ pub fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                     | ((bytes[25] as u32) << 8)
                     | ((bytes[26] as u32) << 16);
                 let h = (bytes[27] as u32)
-                    | ((bytes[28] as u32) << 16)
+                    | ((bytes[28] as u32) << 8)
                     | ((bytes[29] as u32) << 16);
                 return non_zero(w + 1, h + 1);
             }
@@ -1040,7 +1061,6 @@ pub fn scan_epub(epub_path: &Path, settings: &CompanionSettings) -> anyhow::Resu
     let opf_text = read_entry_capped(&mut zip, &opf_path, MAX_SCAN_OPF_BYTES)
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .with_context(|| format!("reading package document {opf_path}"))?;
-    let opf_dir = archive_dir(&opf_path).to_string();
 
     // Manifest: id -> resolved archive path (+ properties).
     let mut manifest: HashMap<String, String> = HashMap::new();
@@ -1073,25 +1093,27 @@ pub fn scan_epub(epub_path: &Path, settings: &CompanionSettings) -> anyhow::Resu
         }
     }
     // Guide cover: an image href, or a document whose first image is it.
+    // Always scanned (even when cover_path was already set by meta/
+    // properties): the guide document still drives cover-doc detection
+    // below. Only overwriting cover_path itself is gated.
     let mut cover_doc_path: Option<String> = None;
-    if cover_path.is_none() {
-        for (_, _, attrs) in collect_tags(&opf_text, "reference") {
-            if attrs.get("type").is_some_and(|t| t == "cover") {
-                if let Some(href) = attrs.get("href") {
-                    let target = strip_fragment_query(href);
-                    if let Some(resolved) = resolve_src(&opf_path, target) {
-                        if is_image_path(&resolved) {
+    for (_, _, attrs) in collect_tags(&opf_text, "reference") {
+        if attrs.get("type").is_some_and(|t| t == "cover") {
+            if let Some(href) = attrs.get("href") {
+                let target = strip_fragment_query(href);
+                if let Some(resolved) = resolve_src(&opf_path, target) {
+                    if is_image_path(&resolved) {
+                        if cover_path.is_none() {
                             cover_path = Some(resolved);
-                        } else {
-                            cover_doc_path = Some(resolved);
                         }
+                    } else if cover_doc_path.is_none() {
+                        cover_doc_path = Some(resolved);
                     }
                 }
-                break;
             }
+            break;
         }
     }
-    let _ = &opf_dir;
 
     // Spine order (paths + ids in parallel; ids drive cover-doc
     // detection below, mirroring crengine's epubfmt cover logic).
@@ -1251,6 +1273,33 @@ pub fn scan_epub(epub_path: &Path, settings: &CompanionSettings) -> anyhow::Resu
         }
     }
 
+    // OPF-only cover: named by meta/properties/guide but never
+    // referenced by a spine document. With keep_cover=false it still
+    // needs an id so the generated cover page can stamp it (worker
+    // cover_match looks it up in the catalog) — appended last with a
+    // deterministic id when it meets the min dimensions; otherwise
+    // (and always with keep_cover=true) it is recorded as skipped.
+    if let Some(cp) = cover_path.clone() {
+        if !by_path.contains_key(&cp) {
+            match entry_dimensions(&mut zip, &cp, &mut dims_cache) {
+                Some((w, h))
+                    if !settings.keep_cover && w >= min_w && h >= min_h && images.len() < 9999 =>
+                {
+                    let id = images.len() as u32 + 1;
+                    by_path.insert(cp.clone(), images.len());
+                    images.push(CatalogImage {
+                        id,
+                        archive_path: cp,
+                        alt: String::new(),
+                        width: w,
+                        height: h,
+                    });
+                }
+                _ => push_other(&cp),
+            }
+        }
+    }
+
     Ok(EpubCatalog {
         book_id,
         images,
@@ -1317,7 +1366,7 @@ pub fn rewrite_html_for_compact(
         let rel = relative_archive_path(archive_dir(doc_path), &placeholder_archive_path(img.id));
         out.push_str(&format!(
             "<img class=\"xtcimg-ph\" src=\"{}\" alt=\"{}\" width=\"{}\" height=\"{}\" \
-             style=\"width:{} !important;height:{}px !important;display:block;margin:0 auto !important;vertical-align:top !important;line-height:0 !important;font-size:0 !important;\"/>",
+             style=\"width:{} !important;height:{}px !important;display:block !important;margin:0 auto !important;vertical-align:top !important;line-height:0 !important;font-size:0 !important;\"/>",
             rel,
             xml_escape_attr(&img.alt),
             width_attr,
@@ -1337,16 +1386,26 @@ pub fn rewrite_html_for_compact(
     // already win; this also covers author rules crengine may rank above
     // inline non-important declarations).
     let css = format!(
-        "<style>img.xtcimg-ph{{width:{} !important;height:{}px !important;display:block;margin:0 auto !important;vertical-align:top !important;line-height:0 !important;font-size:0 !important;}}</style>",
+        "<style>img.xtcimg-ph{{width:{} !important;height:{}px !important;display:block !important;margin:0 auto !important;vertical-align:top !important;line-height:0 !important;font-size:0 !important;}}</style>",
         style_width, box_h
     );
     let lower_bytes = out.as_bytes();
-    let insert_at = find_tag_start(lower_bytes, 0, "head")
-        .and_then(|s| find_tag_end(lower_bytes, s).map(|e| e + 1))
-        .or_else(|| {
-            find_tag_start(lower_bytes, 0, "html")
-                .and_then(|s| find_tag_end(lower_bytes, s).map(|e| e + 1))
-        })
+    // First non-self-closing <head> (find_tag_start already skips
+    // comments/CDATA/PIs); self-closing <head/> is not an insertion
+    // point. Fall back to <html>, then document start.
+    let find_open_end = |name: &str| -> Option<usize> {
+        let mut from = 0usize;
+        while let Some(s) = find_tag_start(lower_bytes, from, name) {
+            match find_tag_end(lower_bytes, s) {
+                Some(gt) if !(gt > s && lower_bytes[gt - 1] == b'/') => return Some(gt + 1),
+                Some(gt) => from = gt + 1,
+                None => return None,
+            }
+        }
+        None
+    };
+    let insert_at = find_open_end("head")
+        .or_else(|| find_open_end("html"))
         .unwrap_or(0);
     out.insert_str(insert_at, &css);
     out
@@ -1367,6 +1426,37 @@ impl PreparedEpub {
     }
 }
 
+/// Find the OPF manifest close tag (`</manifest>` or `</<prefix>:manifest>`),
+/// returning (byte index of its `<`, prefix including ':' or "").
+fn find_manifest_close(text: &str) -> Option<(usize, String)> {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(lt) = find_ci(bytes, "</", pos) else {
+            return None;
+        };
+        let start = lt + 2;
+        let mut end = start;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_' | b':'))
+        {
+            end += 1;
+        }
+        if end > start {
+            let token = &text[start..end];
+            let (prefix, local) = match token.rfind(':') {
+                Some(p) => (&token[..=p], &token[p + 1..]),
+                None => ("", token),
+            };
+            if local.eq_ignore_ascii_case("manifest") {
+                return Some((lt, prefix.to_string()));
+            }
+        }
+        pos = if end > start { end } else { lt + 2 };
+    }
+    None
+}
+
 /// Build the CodeOnlyCompact temp EPUB: every original entry verbatim,
 /// spine documents rewritten with placeholders, placeholder PNG entries
 /// added, and OPF manifest items for them. `catalog` must come from
@@ -1376,6 +1466,26 @@ pub fn prepare_compact_epub(
     catalog: EpubCatalog,
     settings: &CompanionSettings,
     dpi: u16,
+) -> anyhow::Result<PreparedEpub> {
+    prepare_compact_epub_limited(
+        source,
+        catalog,
+        settings,
+        dpi,
+        crate::engine::MAX_EPUB_ENTRY_BYTES,
+    )
+}
+
+/// [`prepare_compact_epub`] with an explicit per-entry decompressed cap
+/// (the worker validates the archive first via
+/// `engine::validate_epub_archive`; this bound keeps a lying ZIP header
+/// from forcing an unbounded allocation even if that check is bypassed).
+pub(crate) fn prepare_compact_epub_limited(
+    source: &Path,
+    catalog: EpubCatalog,
+    settings: &CompanionSettings,
+    dpi: u16,
+    max_entry_bytes: u64,
 ) -> anyhow::Result<PreparedEpub> {
     use anyhow::Context;
     let spine: HashSet<&str> = catalog.spine_paths.iter().map(|s| s.as_str()).collect();
@@ -1392,12 +1502,21 @@ pub fn prepare_compact_epub(
     let path = temp.path().to_path_buf();
 
     let opf_dir = archive_dir(&catalog.opf_path).to_string();
+    // Namespace prefix of the OPF's manifest close tag (e.g. "opf:"),
+    // reused on injected items; "" for unprefixed OPFs.
+    let item_prefix = read_entry_capped(&mut zip, &catalog.opf_path, MAX_SCAN_OPF_BYTES)
+        .map(|b| {
+            find_manifest_close(&String::from_utf8_lossy(&b))
+                .map(|(_, p)| p)
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
     let manifest_items: String = catalog
         .images
         .iter()
         .map(|img| {
             format!(
-                "<item id=\"xtcimg-ph{:04}\" href=\"{}\" media-type=\"image/png\"/>",
+                "<{item_prefix}item id=\"xtcimg-ph{:04}\" href=\"{}\" media-type=\"image/png\"/>",
                 img.id,
                 relative_archive_path(&opf_dir, &placeholder_archive_path(img.id))
             )
@@ -1415,8 +1534,24 @@ pub fn prepare_compact_epub(
             let (name, bytes) = {
                 let mut entry = zip.by_index(idx).context("reading EPUB entry")?;
                 let name = entry.name().to_string();
-                let mut buf = Vec::with_capacity(entry.size() as usize);
-                entry.read_to_end(&mut buf).context("reading EPUB entry")?;
+                let declared = entry.size();
+                if declared > max_entry_bytes {
+                    anyhow::bail!(
+                        "EPUB entry '{name}' is {declared} bytes, exceeding the \
+                         {max_entry_bytes}-byte limit"
+                    );
+                }
+                let mut buf = Vec::with_capacity((declared as usize).min(4 * 1024 * 1024));
+                entry
+                    .by_ref()
+                    .take(max_entry_bytes + 1)
+                    .read_to_end(&mut buf)
+                    .context("reading EPUB entry")?;
+                if buf.len() as u64 > max_entry_bytes {
+                    anyhow::bail!(
+                        "EPUB entry '{name}' decompresses beyond {max_entry_bytes} bytes"
+                    );
+                }
                 (name, buf)
             };
             let is_mimetype = name == "mimetype";
@@ -1428,8 +1563,8 @@ pub fn prepare_compact_epub(
                 rewrite_html_for_compact(&text, &name, &catalog, settings, dpi).into_bytes()
             } else if name == catalog.opf_path {
                 let text = String::from_utf8_lossy(&bytes).into_owned();
-                match text.find("</manifest>") {
-                    Some(pos) => {
+                match find_manifest_close(&text) {
+                    Some((pos, _)) => {
                         let mut t = text.clone();
                         t.insert_str(pos, &manifest_items);
                         t.into_bytes()
@@ -1584,7 +1719,6 @@ pub fn build_xtcimg_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
     use xtc_core::companion::{CompanionMode, CompanionSettings};
 
     fn fake_png(w: u32, h: u32) -> Vec<u8> {
@@ -1878,6 +2012,254 @@ mod tests {
     }
 
     #[test]
+    fn find_ci_past_end_returns_none() {
+        assert_eq!(find_ci(b"hello world", "world", 100), None);
+        assert_eq!(find_ci(b"hello", "lo", 4), None);
+        assert_eq!(find_ci(b"hello", "hello", 0), Some(0));
+        assert_eq!(find_ci(b"hello", "lo", 3), Some(3));
+    }
+
+    #[test]
+    fn scanner_svg_selfclosing_prefixed_and_unclosed() {
+        let doc = "OEBPS/ch.xhtml";
+        // Self-closing <svg/> must not swallow the following real img.
+        let occs = scan_html_occurrences(
+            "<svg/><p><img src=\"real.jpg\"/></p>",
+            doc,
+        );
+        assert_eq!(occs.len(), 1);
+        assert_eq!(occs[0].resolved.as_deref(), Some("OEBPS/real.jpg"));
+        // Prefixed svg/image with prefixed close tag.
+        let occs = scan_html_occurrences(
+            "<s:svg><s:image href=\"a.jpg\"/></s:svg>",
+            doc,
+        );
+        assert_eq!(occs.len(), 1);
+        assert_eq!(occs[0].resolved.as_deref(), Some("OEBPS/a.jpg"));
+        // Unclosed <svg>: advance past its opening tag, keep scanning.
+        let occs = scan_html_occurrences(
+            "<svg><image href=\"a.jpg\"/><p><img src=\"real.jpg\"/></p>",
+            doc,
+        );
+        assert_eq!(occs.len(), 1, "unclosed svg must not break the scan: {occs:?}");
+        assert_eq!(occs[0].resolved.as_deref(), Some("OEBPS/real.jpg"));
+    }
+
+    #[test]
+    fn rewrite_skips_commented_head() {
+        let catalog = EpubCatalog {
+            book_id: 1,
+            images: vec![CatalogImage {
+                id: 1,
+                archive_path: "OEBPS/images/big.jpg".to_string(),
+                alt: String::new(),
+                width: 800,
+                height: 600,
+            }],
+            cover_path: None,
+            other_image_paths: vec![],
+            spine_paths: vec!["OEBPS/text/ch.xhtml".to_string()],
+            opf_path: "OEBPS/content.opf".to_string(),
+        };
+        let html = "<!-- <head> --><html><head><title>x</title></head><body>\
+            <p><img src=\"../images/big.jpg\"/></p></body></html>";
+        let out = rewrite_html_for_compact(
+            html,
+            "OEBPS/text/ch.xhtml",
+            &catalog,
+            &CompanionSettings::default(),
+            220,
+        );
+        let style_at = out.find("<style>img.xtcimg-ph").expect("style injected");
+        let comment_end = out.find("-->").expect("comment present");
+        assert!(
+            style_at > comment_end,
+            "style must be injected after the real <head>, not inside the comment: {out}"
+        );
+    }
+
+    #[test]
+    fn guide_always_scanned_and_opf_only_cover_registered() {
+        use std::io::Write as _;
+        fn build(
+            dir: &Path,
+            opf: &str,
+            docs: &[(&str, &str)],
+            images: &[(&str, Vec<u8>)],
+        ) -> PathBuf {
+            let container = r#"<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oepbs-package+xml"/></rootfiles></container>"#;
+            let path = dir.join("case.epub");
+            let file = std::fs::File::create(&path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            let deflated = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("mimetype", stored).unwrap();
+            zw.write_all(b"application/epub+zip").unwrap();
+            zw.start_file("META-INF/container.xml", deflated).unwrap();
+            zw.write_all(container.as_bytes()).unwrap();
+            zw.start_file("OEBPS/content.opf", deflated).unwrap();
+            zw.write_all(opf.as_bytes()).unwrap();
+            for (name, text) in docs {
+                zw.start_file(name, deflated).unwrap();
+                zw.write_all(text.as_bytes()).unwrap();
+            }
+            for (name, bytes) in images {
+                zw.start_file(name, deflated).unwrap();
+                zw.write_all(bytes).unwrap();
+            }
+            zw.finish().unwrap();
+            path
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        // Case 1: <meta name="cover"> already sets cover_path, but the
+        // guide cover doc (id "front", not cover-related) must STILL be
+        // consumed as a cover doc: its title.jpg gets no id.
+        let opf1 = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="BookID">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="BookID">x</dc:identifier><dc:title>T</dc:title><meta name="cover" content="coverimg"/></metadata>
+  <manifest>
+    <item id="front" href="text/front.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="coverimg" href="images/cover.jpg" media-type="image/jpeg"/>
+  </manifest>
+  <guide><reference type="cover" href="text/front.xhtml"/></guide>
+  <spine toc="ncx"><itemref idref="front"/><itemref idref="ch1"/></spine>
+</package>"#;
+        let front = "<html><body><p><img src=\"../images/title.jpg\"/></p></body></html>";
+        let ch1 = "<html><body><p><img src=\"../images/big.jpg\"/></p></body></html>";
+        let ncx = "<ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\"><head><meta name=\"dtb:uid\" content=\"x\"/></head><docTitle><text>T</text></docTitle><navMap/></ncx>";
+        let path1 = build(
+            dir.path(),
+            opf1,
+            &[
+                ("OEBPS/text/front.xhtml", front),
+                ("OEBPS/text/ch1.xhtml", ch1),
+                ("OEBPS/toc.ncx", ncx),
+            ],
+            &[
+                ("OEBPS/images/cover.jpg", fake_jpeg(1200, 1600)),
+                ("OEBPS/images/title.jpg", fake_jpeg(239, 550)),
+                ("OEBPS/images/big.jpg", fake_jpeg(800, 600)),
+            ],
+        );
+        let cat1 = scan_epub(&path1, &settings(true)).unwrap();
+        assert_eq!(
+            cat1.images.iter().map(|i| (i.id, i.archive_path.as_str())).collect::<Vec<_>>(),
+            vec![(1, "OEBPS/images/big.jpg")],
+            "guide cover doc must be consumed even when meta cover already set"
+        );
+        assert!(cat1.other_image_paths.contains(&"OEBPS/images/title.jpg".to_string()));
+
+        // Case 2: OPF-only cover (meta cover, never referenced by any
+        // spine doc). keep_cover=false registers it appended (last id)
+        // when it meets min dimensions; keep_cover=true leaves it out.
+        let opf2 = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="BookID">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="BookID">x</dc:identifier><dc:title>T</dc:title><meta name="cover" content="coverimg"/></metadata>
+  <manifest>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="coverimg" href="images/cover.jpg" media-type="image/jpeg"/>
+  </manifest>
+  <spine toc="ncx"><itemref idref="ch1"/></spine>
+</package>"#;
+        let path2 = build(
+            dir.path(),
+            opf2,
+            &[("OEBPS/text/ch1.xhtml", ch1), ("OEBPS/toc.ncx", ncx)],
+            &[
+                ("OEBPS/images/cover.jpg", fake_jpeg(1200, 1600)),
+                ("OEBPS/images/big.jpg", fake_jpeg(800, 600)),
+            ],
+        );
+        let cat2 = scan_epub(&path2, &settings(false)).unwrap();
+        assert_eq!(
+            cat2.images.iter().map(|i| (i.id, i.archive_path.as_str())).collect::<Vec<_>>(),
+            vec![(1, "OEBPS/images/big.jpg"), (2, "OEBPS/images/cover.jpg")],
+            "OPF-only cover appended with a deterministic last id when keep_cover=false"
+        );
+        let cat2k = scan_epub(&path2, &settings(true)).unwrap();
+        assert!(
+            cat2k.images.iter().all(|i| i.archive_path != "OEBPS/images/cover.jpg"),
+            "keep_cover=true must not register the OPF-only cover"
+        );
+    }
+
+    #[test]
+    fn prepare_rejects_oversized_entries_without_oom() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _, _) = make_test_epub(dir.path());
+        let st = settings(true);
+        let catalog = scan_epub(&path, &st).unwrap();
+        // A tiny entry cap must reject instead of allocating/reading whole entries.
+        let result = prepare_compact_epub_limited(&path, catalog, &st, 220, 8);
+        assert!(result.is_err(), "oversized entries must be rejected, got ok");
+    }
+
+    #[test]
+    fn prepare_prefixed_manifest_close() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let opf = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" xmlns:opf="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="BookID">
+  <opf:metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="BookID">x</dc:identifier><dc:title>T</dc:title></opf:metadata>
+  <opf:manifest>
+    <opf:item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <opf:item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <opf:item id="img1" href="images/big.jpg" media-type="image/jpeg"/>
+  </opf:manifest>
+  <opf:spine toc="ncx"><opf:itemref idref="ch1"/></opf:spine>
+</package>"#;
+        let container = r#"<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+        let ch1 = "<html><body><p><img src=\"../images/big.jpg\"/></p></body></html>";
+        let ncx = "<ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\"><head><meta name=\"dtb:uid\" content=\"x\"/></head><docTitle><text>T</text></docTitle><navMap/></ncx>";
+        let path = dir.path().join("prefixed.epub");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let deflated = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file("mimetype", stored).unwrap();
+        zw.write_all(b"application/epub+zip").unwrap();
+        for (name, text) in [
+            ("META-INF/container.xml", container),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/text/ch1.xhtml", ch1),
+            ("OEBPS/toc.ncx", ncx),
+        ] {
+            zw.start_file(name, deflated).unwrap();
+            zw.write_all(text.as_bytes()).unwrap();
+        }
+        zw.start_file("OEBPS/images/big.jpg", deflated).unwrap();
+        zw.write_all(&fake_jpeg(800, 600)).unwrap();
+        zw.finish().unwrap();
+
+        let st = settings(true);
+        let catalog = scan_epub(&path, &st).unwrap();
+        assert_eq!(catalog.images.len(), 1, "prefixed OPF must scan: {:?}", catalog.images);
+        let prepared = prepare_compact_epub(&path, catalog, &st, 220).unwrap();
+        let file = std::fs::File::open(prepared.path()).unwrap();
+        let mut zip = zip::ZipArchive::new(file).unwrap();
+        let mut prepared_opf = String::new();
+        zip.by_name("OEBPS/content.opf")
+            .unwrap()
+            .read_to_string(&mut prepared_opf)
+            .unwrap();
+        assert!(
+            prepared_opf.contains("<opf:item id=\"xtcimg-ph0001\""),
+            "prefixed manifest items expected: {prepared_opf}"
+        );
+        let item_at = prepared_opf.find("xtcimg-ph0001").unwrap();
+        let close_at = prepared_opf.find("</opf:manifest>").unwrap();
+        assert!(item_at < close_at, "items inserted before </opf:manifest>");
+    }
+
+    #[test]
     fn dimension_parsers() {
         assert_eq!(image_dimensions(&fake_png(3, 4)), Some((3, 4)));
         assert_eq!(image_dimensions(&fake_jpeg(800, 600)), Some((800, 600)));
@@ -1891,6 +2273,14 @@ mod tests {
         let packed: u32 = (319) | ((239) << 14); // w-1=319, h-1=239
         webp.extend_from_slice(&packed.to_le_bytes());
         assert_eq!(image_dimensions(&webp), Some((320, 240)));
+        // WebP VP8X: 24-bit LE (size-1) width/height after flags+reserved.
+        let mut vp8x = Vec::new();
+        vp8x.extend_from_slice(b"RIFF\x00\x00\x00\x00WEBPVP8X");
+        vp8x.extend_from_slice(&10u32.to_le_bytes());
+        vp8x.extend_from_slice(&[0, 0, 0, 0]);
+        vp8x.extend_from_slice(&[0x03, 0x02, 0x01]); // width-1 = 0x010203
+        vp8x.extend_from_slice(&[0x06, 0x05, 0x04]); // height-1 = 0x040506
+        assert_eq!(image_dimensions(&vp8x), Some((0x010204, 0x040507)));
         assert_eq!(image_dimensions(b"nope"), None);
         assert_eq!(
             svg_dimensions(r#"<svg viewBox="0 0 900 700"></svg>"#),
