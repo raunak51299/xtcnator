@@ -5,10 +5,12 @@
 //! The catalog is the single source of truth for image identity: scanning
 //! walks the OPF spine in order, collects `<img>` and single-image
 //! `<svg><image/></svg>` occurrences, resolves each `src` to its EPUB
-//! archive path, and assigns 1-based ids (in first-appearance order) to
-//! *qualifying* images only — intrinsic size at least the configured
-//! minimum, not external, and not the cover when keep-cover is on.
-//! Reused assets (same archive path) share one id.
+//! archive path, and numbers every image (1-based, first-appearance
+//! order) before any settings-dependent filtering, so an id means the
+//! same picture whatever the settings. Only *qualifying* images —
+//! intrinsic size at least the configured minimum, not external, and not
+//! the cover when keep-cover is on — are cataloged and stamped, so ids
+//! can have gaps. Reused assets (same archive path) share one id.
 //!
 //! CodeOnlyCompact rewriting replaces every qualifying occurrence with a
 //! placeholder `<img>` pointing at a per-id 1×1 PNG entry
@@ -40,22 +42,20 @@ pub fn placeholder_archive_path(image_id: u32) -> String {
     format!("xtcimg/ph{image_id:04}.png")
 }
 
-/// Extract the image id from a placeholder `src` (`.../ph0007.png`), if any.
+/// Extract the image id from a placeholder `src` (`.../xtcimg/ph0007.png`),
+/// if any. Only meaningful for a prepared EPUB: authored images must go
+/// through [`find_in_catalog`].
 pub fn placeholder_id_from_src(src: &str) -> Option<u32> {
-    let bytes = src.as_bytes();
-    let mut i = 0;
-    while i + 6 <= bytes.len() {
-        if bytes[i] == b'p' && bytes[i + 1] == b'h' {
-            let digits = &src[i + 2..i + 6];
-            if digits.bytes().all(|b| b.is_ascii_digit()) {
-                if src[i + 6..].starts_with(".png") {
-                    return digits.parse().ok();
-                }
-            }
-        }
-        i += 1;
+    let mut segments = src.rsplit('/');
+    let file = segments.next()?;
+    if segments.next()? != "xtcimg" {
+        return None;
     }
-    None
+    let digits = file.strip_prefix("ph")?.strip_suffix(".png")?;
+    if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// One qualifying image in the EPUB, with its companion id.
@@ -74,7 +74,7 @@ pub struct CatalogImage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpubCatalog {
     pub book_id: u32,
-    /// Qualifying images in id order (id == index + 1).
+    /// Qualifying images in ascending id order (ids can have gaps).
     pub images: Vec<CatalogImage>,
     /// Archive path of the cover image, when detected (regardless of the
     /// keep-cover setting; the cover is in `images` only when kept off).
@@ -125,9 +125,6 @@ pub fn find_in_catalog<'a>(catalog: &'a EpubCatalog, src: &str) -> Option<&'a Ca
     let src = src.trim();
     if src.is_empty() || is_external_src(src) {
         return None;
-    }
-    if let Some(id) = placeholder_id_from_src(src) {
-        return catalog.by_id(id);
     }
     let stripped = strip_fragment_query(src);
     let decoded = percent_decode(stripped);
@@ -1209,6 +1206,9 @@ pub fn scan_epub(epub_path: &Path, settings: &CompanionSettings) -> anyhow::Resu
 
     let mut images: Vec<CatalogImage> = Vec::new();
     let mut by_path: HashMap<String, usize> = HashMap::new();
+    // Every paginated image takes a number BEFORE any settings-dependent
+    // filter, so changing settings never moves a number to another picture.
+    let mut numbered: HashSet<String> = HashSet::new();
     let mut dims_cache: HashMap<String, Option<(u32, u32)>> = HashMap::new();
     let mut other_image_paths: Vec<String> = Vec::new();
     let mut other_seen: HashSet<String> = HashSet::new();
@@ -1244,6 +1244,10 @@ pub fn scan_epub(epub_path: &Path, settings: &CompanionSettings) -> anyhow::Resu
                 }
                 continue;
             }
+            if !numbered.insert(resolved.clone()) {
+                continue;
+            }
+            let id = numbered.len() as u32;
             let Some((w, h)) = entry_dimensions(&mut zip, &resolved, &mut dims_cache) else {
                 push_other(&resolved);
                 continue;
@@ -1257,11 +1261,10 @@ pub fn scan_epub(epub_path: &Path, settings: &CompanionSettings) -> anyhow::Resu
                 push_other(&resolved);
                 continue;
             }
-            if images.len() >= 9999 {
+            if id > 9999 {
                 push_other(&resolved);
                 continue;
             }
-            let id = images.len() as u32 + 1;
             by_path.insert(resolved.clone(), images.len());
             images.push(CatalogImage {
                 id,
@@ -1281,11 +1284,12 @@ pub fn scan_epub(epub_path: &Path, settings: &CompanionSettings) -> anyhow::Resu
     // (and always with keep_cover=true) it is recorded as skipped.
     if let Some(cp) = cover_path.clone() {
         if !by_path.contains_key(&cp) {
+            // Spine images are all numbered by now, so this is stable too.
+            let id = numbered.len() as u32 + 1;
             match entry_dimensions(&mut zip, &cp, &mut dims_cache) {
                 Some((w, h))
-                    if !settings.keep_cover && w >= min_w && h >= min_h && images.len() < 9999 =>
+                    if !settings.keep_cover && w >= min_w && h >= min_h && id <= 9999 =>
                 {
-                    let id = images.len() as u32 + 1;
                     by_path.insert(cp.clone(), images.len());
                     images.push(CatalogImage {
                         id,
@@ -1823,8 +1827,8 @@ mod tests {
             got,
             vec![
                 ("OEBPS/images/big.jpg", 1),
-                ("OEBPS/images/second.jpg", 2),
-                ("OEBPS/images/diagram.svg", 3),
+                ("OEBPS/images/second.jpg", 3),
+                ("OEBPS/images/diagram.svg", 4),
             ],
             "dedup + small skip + cover skip + external skip"
         );
@@ -1837,7 +1841,34 @@ mod tests {
         let catalog2 = scan_epub(&path, &settings(false)).unwrap();
         assert_eq!(catalog2.images.len(), 4, "cover joins the catalog when not kept");
         assert_eq!(catalog2.images[3].archive_path, "OEBPS/images/cover.jpg");
-        assert_eq!(catalog2.images[3].id, 4);
+        assert_eq!(catalog2.images[3].id, 5);
+    }
+
+    #[test]
+    fn image_ids_do_not_move_when_settings_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _, _) = make_test_epub(dir.path());
+        let ids = |min: u16, keep_cover: bool| {
+            let st = CompanionSettings {
+                min_width: min,
+                min_height: min,
+                ..settings(keep_cover)
+            };
+            let catalog = scan_epub(&path, &st).unwrap();
+            catalog
+                .images
+                .into_iter()
+                .map(|i| (i.archive_path, i.id))
+                .collect::<HashMap<_, _>>()
+        };
+        let all = ids(0, false);
+        for (min, keep_cover) in [(0, true), (160, false), (160, true), (700, true)] {
+            let some = ids(min, keep_cover);
+            assert!(some.len() < all.len());
+            for (path, id) in some {
+                assert_eq!(all[&path], id, "{path} moved (min {min}, cover {keep_cover})");
+            }
+        }
     }
 
     #[test]
@@ -1851,14 +1882,13 @@ mod tests {
         );
         assert_eq!(
             find_in_catalog(&catalog, "images/second.jpg").map(|i| i.id),
-            Some(2)
+            Some(3)
         );
         assert_eq!(find_in_catalog(&catalog, "https://x.invalid/big.jpg"), None);
         assert_eq!(find_in_catalog(&catalog, ""), None);
-        assert_eq!(
-            find_in_catalog(&catalog, "../xtcimg/ph0003.png").map(|i| i.id),
-            Some(3)
-        );
+        // Placeholders are resolved by the CodeOnly stamping path only,
+        // so an authored image can never borrow another image's id.
+        assert_eq!(find_in_catalog(&catalog, "../xtcimg/ph0003.png"), None);
     }
 
     #[test]
@@ -1990,7 +2020,7 @@ mod tests {
             .iter()
             .map(|i| (i.id, i.archive_path.as_str()))
             .collect();
-        assert_eq!(got, vec![(1, "OEBPS/images/big.jpg")]);
+        assert_eq!(got, vec![(2, "OEBPS/images/big.jpg")], "the kept cover still holds id 1");
         assert!(kept.other_image_paths.contains(&"OEBPS/images/title.jpg".to_string()));
         assert!(kept.other_image_paths.contains(&"OEBPS/images/cover.jpg".to_string()));
 
@@ -2293,6 +2323,13 @@ mod tests {
         assert_eq!(placeholder_id_from_src("../xtcimg/ph0007.png"), Some(7));
         assert_eq!(placeholder_id_from_src("xtcimg/ph9999.png"), Some(9999));
         assert_eq!(placeholder_id_from_src("images/photo.png"), None);
+        // Authored names that merely contain "phNNNN.png" are not
+        // placeholders, and non-ASCII names must not panic.
+        assert_eq!(placeholder_id_from_src("images/graph0001.png"), None);
+        assert_eq!(placeholder_id_from_src("images/ph0001.png"), None);
+        assert_eq!(placeholder_id_from_src("xtcimg/graph0001.png"), None);
+        assert_eq!(placeholder_id_from_src("images/graphiqué.png"), None);
+        assert_eq!(placeholder_id_from_src("xtcimg/phiqué.png"), None);
         assert_eq!(
             relative_archive_path("OEBPS/text", "xtcimg/ph0001.png"),
             "../../xtcimg/ph0001.png"
@@ -2326,14 +2363,14 @@ mod tests {
         };
         assert!(chapter.contains("xtcimg-ph"), "placeholder class present");
         assert!(chapter.contains("ph0001.png"));
-        assert!(chapter.contains("../../xtcimg/ph0002.png") || chapter.contains("xtcimg/ph0002.png"));
+        assert!(chapter.contains("../../xtcimg/ph0003.png") || chapter.contains("xtcimg/ph0003.png"));
         assert!(!chapter.contains("../images/big.jpg\""), "big.jpg img replaced");
         assert!(!chapter.contains("<svg"), "single-image svg replaced");
         assert!(chapter.contains("small.png"), "small image untouched");
         assert!(chapter.contains("images/cover.jpg"), "kept cover untouched");
         assert!(chapter.contains("img.xtcimg-ph"), "style rule injected");
         // Placeholder entries exist and are the 1x1 PNG.
-        for id in 1..=3 {
+        for id in [1, 3, 4] {
             let name = placeholder_archive_path(id);
             let bytes = read_entry(&mut zip, &name).expect("placeholder entry");
             assert_eq!(bytes, PLACEHOLDER_PNG);

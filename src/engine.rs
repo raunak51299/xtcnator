@@ -655,11 +655,10 @@ pub(crate) fn validate_epub_archive(epub: &Path) -> Result<()> {
 /// observed, so a zip-bomb is rejected without allocating its
 /// decompressed size.
 ///
-/// Fail-open policy: if the `zip` crate cannot parse the archive at
-/// all, or an entry errors mid-read (unsupported method/encryption),
-/// this returns `Ok` and crengine handles/fails the file exactly as
-/// before -- unless a cap was already breached before the error, in
-/// which case the breach `Err` below has already fired.
+/// Fail-closed: an archive that cannot be fully verified (unparsable,
+/// encrypted or unsupported entry, corrupt data, or headers crengine
+/// would read differently) is rejected. A CRC mismatch alone is
+/// tolerated: every byte of that entry has been counted by then.
 fn validate_epub_archive_with_limits(
     epub: &Path,
     max_entries: usize,
@@ -675,8 +674,10 @@ fn validate_epub_archive_with_limits(
     };
     let mut archive = match zip::ZipArchive::new(file) {
         Ok(a) => a,
-        // Not a zip the crate can parse: fail open (above).
-        Err(_) => return Ok(()),
+        Err(e) => anyhow::bail!(
+            "EPUB rejected: not a readable ZIP archive: {e} ({})",
+            epub.display()
+        ),
     };
     if archive.len() > max_entries {
         anyhow::bail!(
@@ -685,20 +686,17 @@ fn validate_epub_archive_with_limits(
             epub.display()
         );
     }
+    check_zip_structure(epub, &mut archive, max_entry_bytes)
+        .with_context(|| format!("EPUB rejected ({})", epub.display()))?;
     let mut total_bytes: u64 = 0;
     let mut buf = [0u8; 64 * 1024];
     for index in 0..archive.len() {
-        // Defensive mirror of the `len()` check above.
-        if index + 1 > max_entries {
-            anyhow::bail!(
-                "EPUB rejected: entry count exceeds limit of {max_entries} ({})",
-                epub.display()
-            );
-        }
         let mut entry = match archive.by_index(index) {
             Ok(e) => e,
-            // Entry-level error before any breach: fail open.
-            Err(_) => return Ok(()),
+            Err(e) => anyhow::bail!(
+                "EPUB rejected: entry {index} cannot be read: {e} ({})",
+                epub.display()
+            ),
         };
         let mut entry_bytes: u64 = 0;
         loop {
@@ -723,10 +721,128 @@ fn validate_epub_archive_with_limits(
                         );
                     }
                 }
-                // Mid-read error before any breach: fail open.
-                Err(_) => return Ok(()),
+                // Raised by the zip crate only after the last byte.
+                Err(e) if e.to_string().contains("Invalid checksum") => break,
+                Err(e) => anyhow::bail!(
+                    "EPUB rejected: entry {} is corrupt: {e} ({})",
+                    entry.name(),
+                    epub.display()
+                ),
             }
         }
+    }
+    Ok(())
+}
+
+/// crengine does not read a ZIP the way the `zip` crate does: it takes
+/// each entry's method and sizes from the local header, opens the first
+/// of duplicate names, and walks the central directory up to its end
+/// record rather than by count. Require both views to agree, so the
+/// size checks apply to what crengine will actually decompress.
+fn check_zip_structure(
+    epub: &Path,
+    archive: &mut zip::ZipArchive<std::fs::File>,
+    max_entry_bytes: u64,
+) -> Result<()> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    fn u16_at(b: &[u8], at: usize) -> u16 {
+        u16::from_le_bytes(b[at..at + 2].try_into().unwrap())
+    }
+    fn u32_at(b: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+    }
+
+    anyhow::ensure!(archive.offset() == 0, "data precedes the ZIP archive");
+    let mut raw = std::fs::File::open(epub)?;
+    let directory = archive.central_directory_start();
+
+    // The last end-of-central-directory signature is the one crengine uses.
+    let len = raw.seek(SeekFrom::End(0))?;
+    raw.seek(SeekFrom::Start(len.saturating_sub(22 + u64::from(u16::MAX))))?;
+    let mut tail = Vec::new();
+    raw.read_to_end(&mut tail)?;
+    let end = tail
+        .windows(4)
+        .rposition(|w| w == b"PK\x05\x06")
+        .context("no end of central directory")?;
+    let record = &tail[end..];
+    anyhow::ensure!(
+        record.len() >= 22
+            && record.len() == 22 + usize::from(u16_at(record, 20))
+            && !record.windows(4).any(|w| w == b"PK\x06\x06")
+            && [u32::MAX, u32::try_from(directory).unwrap_or(u32::MAX)]
+                .contains(&u32_at(record, 16)),
+        "ambiguous end of central directory"
+    );
+
+    raw.seek(SeekFrom::Start(directory))?;
+    let mut records = 0;
+    loop {
+        let mut header = [0u8; 46];
+        raw.read_exact(&mut header[..4])?;
+        match &header[..4] {
+            b"PK\x01\x02" => {}
+            b"PK\x05\x06" | b"PK\x06\x06" => break,
+            _ => anyhow::bail!("malformed central directory"),
+        }
+        raw.read_exact(&mut header[4..])?;
+        let skip = [28, 30, 32]
+            .iter()
+            .map(|&at| i64::from(u16_at(&header, at)))
+            .sum();
+        raw.seek(SeekFrom::Current(skip))?;
+        records += 1;
+        anyhow::ensure!(records <= archive.len(), "duplicate or unlisted entries");
+    }
+    anyhow::ensure!(records == archive.len(), "duplicate or unlisted entries");
+
+    for index in 0..archive.len() {
+        let entry = archive.by_index_raw(index)?;
+        let method = match entry.compression() {
+            zip::CompressionMethod::Stored => 0,
+            zip::CompressionMethod::Deflated => 8,
+            m => anyhow::bail!("entry {} uses unsupported method {m}", entry.name()),
+        };
+        anyhow::ensure!(
+            entry.size() <= max_entry_bytes,
+            "entry {} declares {} bytes, exceeding per-entry limit of {max_entry_bytes}",
+            entry.name(),
+            entry.size()
+        );
+        let mut local = [0u8; 30];
+        raw.seek(SeekFrom::Start(entry.header_start()))?;
+        raw.read_exact(&mut local)?;
+        let mut packed = u64::from(u32_at(&local, 18));
+        let mut unpacked = u64::from(u32_at(&local, 22));
+        let max32 = u64::from(u32::MAX);
+        if packed == max32 || unpacked == max32 {
+            // ZIP64: the real sizes are in extra field 0x0001.
+            raw.seek(SeekFrom::Current(i64::from(u16_at(&local, 26))))?;
+            let mut extra = vec![0u8; usize::from(u16_at(&local, 28))];
+            raw.read_exact(&mut extra)?;
+            let mut rest = extra.as_slice();
+            while rest.len() >= 4 && u16_at(rest, 0) != 1 {
+                rest = rest.get(4 + usize::from(u16_at(rest, 2))..).unwrap_or(&[]);
+            }
+            let (fields, _) = rest.get(4..).unwrap_or(&[]).as_chunks::<8>();
+            let mut fields = fields.iter();
+            for size in [&mut unpacked, &mut packed] {
+                if *size == max32 {
+                    let field = fields.next().context("missing ZIP64 size")?;
+                    *size = u64::from_le_bytes(*field);
+                }
+            }
+        }
+        // All-zero local sizes (data descriptor) defer to the directory.
+        anyhow::ensure!(
+            &local[..4] == b"PK\x03\x04"
+                && u16_at(&local, 8) == method
+                && ((packed, unpacked) == (0, 0)
+                    || (packed, unpacked) == (entry.compressed_size(), entry.size())),
+            "entry {} has conflicting ZIP headers",
+            entry.name()
+        );
     }
     Ok(())
 }
@@ -1470,11 +1586,51 @@ mod tests {
     }
 
     #[test]
-    fn preflight_non_zip_fails_open_ok() {
+    fn preflight_rejects_non_zip() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("not-a-zip.epub");
         std::fs::write(&path, b"not an epub").unwrap();
-        // Fail-open: crengine produces its usual error for non-zips.
+        assert!(validate_epub_archive_with_limits(&path, 100, 1024, 1024).is_err());
+    }
+
+    #[test]
+    fn preflight_rejects_what_it_cannot_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.epub");
+        write_test_zip(&path, &[("a.txt", b"hello"), ("b.txt", b"world")]);
+        let good = std::fs::read(&path).unwrap();
+        let find = |signature: &[u8], nth: usize| {
+            good.windows(4)
+                .enumerate()
+                .filter(|(_, w)| *w == signature)
+                .nth(nth)
+                .unwrap()
+                .0
+        };
+        let local = find(b"PK\x03\x04", 0);
+        let central = find(b"PK\x01\x02", 0);
+        let second_local = find(b"PK\x03\x04", 1);
+        let second_central = find(b"PK\x01\x02", 1);
+        let check = |label: &str, patches: &[(usize, &[u8])]| {
+            let mut bytes = good.clone();
+            for (at, patch) in patches {
+                bytes[*at..*at + patch.len()].copy_from_slice(patch);
+            }
+            std::fs::write(&path, bytes).unwrap();
+            assert!(
+                validate_epub_archive_with_limits(&path, 100, 1024, 1024).is_err(),
+                "{label} must be rejected"
+            );
+        };
+        check("encrypted entry", &[(local + 6, &[1]), (central + 8, &[1])]);
+        check("local size differs", &[(local + 22, &[200])]);
+        check("local method differs", &[(local + 8, &[0])]);
+        check(
+            "duplicate name",
+            &[(second_local + 30, b"a"), (second_central + 46, b"a")],
+        );
+
+        std::fs::write(&path, &good).unwrap();
         assert!(validate_epub_archive_with_limits(&path, 100, 1024, 1024).is_ok());
     }
 }

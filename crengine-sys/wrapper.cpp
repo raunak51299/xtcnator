@@ -618,6 +618,9 @@ XtcBook* xtc_book_open(const char* epub_path, const char* font_dir, const char* 
         props->setColor(PROP_BACKGROUND_COLOR, 0xFFFFFF);
         props->setColor(PROP_FONT_COLOR, 0x000000);
         props->setColor(PROP_STATUS_FONT_COLOR, 0x000000);
+        // crengine defaults to a two-column spread in landscape, but the
+        // wrapper exports one column per page: the second would be lost.
+        props->setInt(PROP_LANDSCAPE_PAGES, 1);
         applyProps(view, props);
     }
     XtcBookImpl* b = new XtcBookImpl();

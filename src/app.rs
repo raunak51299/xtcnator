@@ -727,7 +727,9 @@ impl App {
             // Apply's bare Done, which staged nothing): discard the
             // staged pages and metadata/TOC, keep the previous
             // complete set on screen and exportable.
-            if self.pending_file_name.take().is_some() {
+            // A superseded Open keeps its pending name: the newer run
+            // converts the same book and commits it.
+            if self.in_flight_runs == 0 && self.pending_file_name.take().is_some() {
                 // Failed/cancelled OPEN run (never commits): the
                 // worker discarded its previous snapshot when it
                 // opened the new book, so the displayed set is no
@@ -735,6 +737,10 @@ impl App {
                 // (Apply rerun failures keep the previous book:
                 // `pending_file_name` is None for those.)
                 self.clear_display_state();
+                // Unmark the row so clicking it retries, and drop the
+                // worker's book so a later Apply cannot revive it.
+                self.current_file = None;
+                self.worker.send(Command::ClearBook);
             }
             if was_pending {
                 // The preview may have live-swapped to a pending page
@@ -3208,6 +3214,57 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!app.pages.is_empty());
+    }
+
+    fn settle(app: &mut App) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while app.in_flight_runs > 0 && std::time::Instant::now() < deadline {
+            app.handle_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.in_flight_runs, 0);
+    }
+
+    #[test]
+    fn setting_change_during_open_keeps_the_book_identity() {
+        let mut app = App::new();
+        app.add_files(&[PathBuf::from("tests/fixtures/mini.epub")]);
+        app.settings.typography.font_face = "Literata".to_string();
+        app.mark_dirty();
+        app.dirty_since = Some(std::time::Instant::now() - Duration::from_millis(301));
+        app.maybe_send_apply();
+        assert_eq!(app.in_flight_runs, 2, "Apply must supersede the Open");
+        settle(&mut app);
+        assert_eq!(app.file_name.as_deref(), Some("mini.epub"));
+        assert_eq!(app.current_file, Some(0));
+        assert!(!app.pages.is_empty());
+    }
+
+    #[test]
+    fn failed_or_cancelled_open_can_be_retried_from_its_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.epub");
+        std::fs::write(&bad, b"not an epub").unwrap();
+        let mut app = App::new();
+        app.add_files(&[bad]);
+        settle(&mut app);
+        assert_eq!(app.current_file, None);
+        app.switch_to_file(0);
+        assert_eq!(app.in_flight_runs, 1, "clicking the row must retry");
+        settle(&mut app);
+
+        let mut app = App::new();
+        app.add_files(&[PathBuf::from("tests/fixtures/mini.epub")]);
+        app.worker.send(Command::Cancel);
+        settle(&mut app);
+        // The worker may win the race and finish before the Cancel.
+        if app.pages.is_empty() {
+            assert_eq!(app.current_file, None);
+            app.switch_to_file(0);
+            assert_eq!(app.in_flight_runs, 1, "clicking the row must retry");
+            settle(&mut app);
+            assert!(!app.pages.is_empty());
+        }
     }
 
     #[test]

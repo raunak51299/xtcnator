@@ -192,9 +192,16 @@ pub fn crc32(bytes: &[u8]) -> u32 {
     crc ^ 0xFFFF_FFFF
 }
 
-/// Deterministic 6-digit book id: `crc32(epub_bytes) % 1_000_000`.
+/// Bump when the way image ids are assigned changes, so codes already on
+/// a device can't resolve to the wrong picture in a newer bundle.
+const IMAGE_NUMBERING_VERSION: u8 = 2;
+
+/// Deterministic 6-digit book id, from the EPUB content and the image
+/// numbering version.
 pub fn book_id_for_bytes(epub_bytes: &[u8]) -> u32 {
-    crc32(epub_bytes) % 1_000_000
+    let mut seed = crc32(epub_bytes).to_le_bytes().to_vec();
+    seed.push(IMAGE_NUMBERING_VERSION);
+    crc32(&seed) % 1_000_000
 }
 
 /// 10-digit payload `BBBBBBIIII` (book id zero-padded to 6, 1-based image
@@ -715,8 +722,8 @@ mod tests {
     fn crc32_and_book_id_known_vectors() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32(b""), 0);
-        assert_eq!(book_id_for_bytes(b"123456789"), 780_262);
-        assert_eq!(book_id_for_bytes(b""), 0);
+        // Must differ from the version 1 scheme (`crc32 % 1_000_000`).
+        assert_ne!(book_id_for_bytes(b"123456789"), 780_262);
     }
 
     #[test]

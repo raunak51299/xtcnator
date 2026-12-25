@@ -128,6 +128,35 @@ fn toc_start_pages_are_cover_inclusive_file_indices() {
     }
 }
 
+/// Landscape pages are a single full-width column: crengine's default
+/// two-column spread only had its first column drawn.
+#[test]
+fn landscape_text_spans_the_page_width() {
+    unsafe {
+        let path = std::ffi::CString::new(fixture().to_str().unwrap()).unwrap();
+        let empty = std::ffi::CString::new("").unwrap();
+        let book = xtc_book_open(path.as_ptr(), empty.as_ptr(), empty.as_ptr());
+        assert!(!book.is_null());
+        xtc_book_set_screen(book, 800, 480, 220);
+        xtc_book_set_typography(
+            book, empty.as_ptr(), 26, 120, 20, 20, 20, 20, -1, empty.as_ptr(), 0, 400, 100, 1,
+        );
+        assert_eq!(xtc_book_paginate(book), 0);
+        let mut w = 0;
+        let mut h = 0;
+        let buf = xtc_book_render_page(book, 0, &mut w, &mut h);
+        assert!(!buf.is_null());
+        let page = std::slice::from_raw_parts(buf, (w * h) as usize);
+        let rightmost_ink = page
+            .chunks(w as usize)
+            .filter_map(|row| row.iter().rposition(|&v| v < 128))
+            .max()
+            .expect("page has ink");
+        xtc_book_close(book);
+        assert!(rightmost_ink > 600, "text stops at x={rightmost_ink} of 800");
+    }
+}
+
 #[test]
 fn bad_path_returns_null() {
     unsafe {

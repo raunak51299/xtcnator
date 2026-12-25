@@ -20,8 +20,10 @@ sidecar bundle (`.xtcimg`), without changing the `.xtc`/`.xtch` formats.
   module scale 3/4 px (default 4), compact style
   `BareSquare`/`MinimalCard` (default), min image size (default 160×120).
 - G2 Code: ECC200 DataMatrix 12×12, payload `BBBBBBIIII`
-  (book id = `crc32(epub_bytes) % 1_000_000`; image id 1-based, deduplicated by
-  EPUB archive path), 1-module white quiet zone, 1 px black hairline border,
+  (book id = 6 digits derived from the EPUB's CRC-32 and the image numbering
+  version; image id 1-based, deduplicated by EPUB archive path and assigned to
+  every paginated image before size/cover filtering, so ids can have gaps but
+  never move when settings change), 1-module white quiet zone, 1 px black hairline border,
   stamped post-dither and post-invert at literal black/white in 1-bit and 2-bit.
 - G3 `CodeOnlyCompact` collapses qualifying images *before* pagination so text
   reflows; the code/card is stamped pixel-crisp after layout from the reported
