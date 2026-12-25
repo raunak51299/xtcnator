@@ -1,6 +1,5 @@
 package com.xtc.imageviewer.ui
 
-import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -34,20 +33,14 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import androidx.core.net.toUri
-import com.xtc.imageviewer.data.ImageLoader
 import com.xtc.imageviewer.data.IndexedBook
-import kotlinx.coroutines.launch
-import androidx.compose.runtime.rememberCoroutineScope
 
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
@@ -56,8 +49,8 @@ fun LibraryScreen(
     onBack: () -> Unit,
     onChangeFolder: () -> Unit,
     onOpenBook: (IndexedBook) -> Unit,
+    onReindex: () -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
     BackHandler { onBack() }
     Scaffold(
         containerColor = Color.Black,
@@ -81,7 +74,7 @@ fun LibraryScreen(
                 Button(onClick = onChangeFolder) { Text("Change folder") }
                 OutlinedButton(
                     enabled = state.treeUri != null && !state.indexing,
-                    onClick = { scope.launch { state.reindex() } },
+                    onClick = onReindex,
                 ) { Text("Refresh") }
                 OutlinedButton(onClick = onBack) { Text("Scanner") }
             }
@@ -124,7 +117,14 @@ fun LibraryScreen(
                             if (book.isDuplicate) {
                                 Spacer(Modifier.size(4.dp))
                                 Text(
-                                    "⚠ Duplicate book_id — the most recently modified copy is used when scanning.",
+                                    "⚠ Older copy — the most recently modified one is used when scanning.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFFFFCC80),
+                                )
+                            } else if (book.sharesBookId) {
+                                Spacer(Modifier.size(4.dp))
+                                Text(
+                                    "⚠ Another book has the same book_id — you may be asked which one when scanning.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Color(0xFFFFCC80),
                                 )
@@ -144,8 +144,6 @@ fun GalleryScreen(
     onBack: () -> Unit,
     onOpenImage: (Int) -> Unit,
 ) {
-    val context = LocalContext.current
-    val resolver = context.contentResolver
     val images = book.manifest.images.sortedBy { it.id }
     BackHandler { onBack() }
     Scaffold(
@@ -183,13 +181,7 @@ fun GalleryScreen(
             modifier = Modifier.fillMaxSize().padding(padding).navigationBarsPadding(),
         ) {
             items(images, key = { it.id }) { entry ->
-                val bitmap by produceState<Bitmap?>(
-                    initialValue = null,
-                    key1 = book.uri,
-                    key2 = entry.id,
-                ) {
-                    value = ImageLoader.load(resolver, book.uri.toUri(), entry.file, maxDim = 320)
-                }
+                val image by rememberBookImage(book, entry.file, maxDim = 320)
                 Column(
                     Modifier
                         .clickable { onOpenImage(entry.id) }
@@ -202,7 +194,7 @@ fun GalleryScreen(
                             .background(Color.Black),
                         contentAlignment = Alignment.Center,
                     ) {
-                        val bmp = bitmap
+                        val bmp = (image as? BookImage.Ready)?.bitmap
                         if (bmp != null) {
                             Image(
                                 bitmap = bmp.asImageBitmap(),
@@ -211,7 +203,7 @@ fun GalleryScreen(
                                 modifier = Modifier.fillMaxSize(),
                             )
                         } else {
-                            Text("…", color = Color.White)
+                            Text(if (image is BookImage.Failed) "⚠" else "…", color = Color.White)
                         }
                     }
                     Column(Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {

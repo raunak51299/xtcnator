@@ -35,18 +35,17 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
             <!-- Open a tapped .xtcimg from a file manager / SAF picker.
-                 The payload is resolved through the persisted library
-                 folder when possible; a one-off opened file is indexed
-                 on the fly by the viewer entry path. -->
+                 A one-off opened file is indexed on the fly. Providers
+                 report the unknown extension as octet-stream and often
+                 hide the file name, so this can't filter by extension;
+                 the app rejects anything that isn't a valid bundle. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="content" />
                 <data android:scheme="file" />
-                <data android:mimeType="application/zip" />
                 <data android:mimeType="application/octet-stream" />
-                <data android:pathPattern=".*\\.xtcimg" />
             </intent-filter>
         </activity>
 

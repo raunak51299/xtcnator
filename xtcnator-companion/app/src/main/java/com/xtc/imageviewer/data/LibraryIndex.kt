@@ -16,9 +16,20 @@ data class IndexedBook(
     val size: Long,
     val lastModified: Long,
     val manifest: Manifest,
-    /** True when another file with the same book_id was modified later. */
+    /** True when another copy of this book was modified later. */
     val isDuplicate: Boolean = false,
+    /** True when a different book has the same 6-digit book_id. */
+    val sharesBookId: Boolean = false,
 )
+
+/** What a scanned code refers to in the current library. */
+sealed interface ScanResolution {
+    data class Open(val book: IndexedBook) : ScanResolution
+    /** Different books share the id; the user has to pick. */
+    data class Choose(val books: List<IndexedBook>) : ScanResolution
+    data class MissingImage(val book: IndexedBook) : ScanResolution
+    data object UnknownBook : ScanResolution
+}
 
 /** On-disk index cache entry (one per .xtcimg file). */
 @Serializable
@@ -40,23 +51,46 @@ object LibraryIndexLogic {
     fun shouldReindex(cached: CachedIndexEntry?, size: Long, lastModified: Long): Boolean =
         cached == null || cached.size != size || cached.lastModified != lastModified
 
-    /** Winner per book_id: most recently modified (ties: larger file). */
-    fun winnersByBookId(books: List<IndexedBook>): Map<String, IndexedBook> =
-        books.groupBy { it.bookId }.mapValues { (_, group) ->
-            group.maxWithOrNull(
-                compareBy<IndexedBook> { it.lastModified }.thenBy { it.size }
-            )!!
-        }
+    /** Copies of one book agree on id, title and author. */
+    private fun identity(book: IndexedBook): List<String> = listOf(
+        book.bookId,
+        (book.title ?: book.fileName).trim().lowercase(),
+        book.author.orEmpty().trim().lowercase(),
+    )
 
-    /** Flag every non-winner sharing a book_id as a duplicate. */
+    private val newest = compareBy<IndexedBook> { it.lastModified }.thenBy { it.size }
+
+    /** One entry per distinct book: its newest copy (ties: larger file). */
+    private fun newestCopies(books: List<IndexedBook>): List<IndexedBook> =
+        books.groupBy(::identity).values.map { it.maxWithOrNull(newest)!! }
+
+    /** Flag older copies and book_ids shared by different books. */
     fun markDuplicates(books: List<IndexedBook>): List<IndexedBook> {
-        val winners = winnersByBookId(books)
+        val current = newestCopies(books)
+        val currentUris = current.mapTo(HashSet()) { it.uri }
+        val shared = current.groupBy { it.bookId }.filterValues { it.size > 1 }.keys
         return books.map { book ->
-            if (book.bookId in winners && winners.getValue(book.bookId).uri != book.uri) {
-                book.copy(isDuplicate = true)
-            } else {
-                book
-            }
+            book.copy(
+                isDuplicate = book.uri !in currentUris,
+                sharesBookId = book.bookId in shared,
+            )
+        }
+    }
+
+    /** Folder books plus externally opened files the folder doesn't contain. */
+    fun merge(folder: List<IndexedBook>, oneOff: Collection<IndexedBook>): List<IndexedBook> {
+        val folderUris = folder.mapTo(HashSet()) { it.uri }
+        return markDuplicates(folder + oneOff.filter { it.uri !in folderUris })
+    }
+
+    fun resolveScan(books: List<IndexedBook>, bookId: String, imageId: Int): ScanResolution {
+        val candidates = newestCopies(books.filter { it.bookId == bookId })
+        if (candidates.isEmpty()) return ScanResolution.UnknownBook
+        val withImage = candidates.filter { book -> book.manifest.images.any { it.id == imageId } }
+        return when (withImage.size) {
+            0 -> ScanResolution.MissingImage(candidates.maxWithOrNull(newest)!!)
+            1 -> ScanResolution.Open(withImage.single())
+            else -> ScanResolution.Choose(withImage.sortedWith(newest.reversed()))
         }
     }
 }

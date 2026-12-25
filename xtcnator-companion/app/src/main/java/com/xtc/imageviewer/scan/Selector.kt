@@ -10,6 +10,13 @@ data class CodeDetection(
 )
 
 /**
+ * ML Kit reports boxes in the upright image, while the sensor frame is
+ * sideways at 90/270 degrees. Returns (width, height) of the upright one.
+ */
+fun uprightFrameSize(width: Int, height: Int, rotationDegrees: Int): Pair<Int, Int> =
+    if (rotationDegrees % 180 == 0) width to height else height to width
+
+/**
  * Multi-code selection for two-card pages (e.g. IMG 04 + IMG 05 on one
  * e-ink page): pick the detection whose bounding-box center is closest
  * to the frame center (the visual reticle). Ties go to the larger box.

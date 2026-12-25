@@ -2,8 +2,8 @@ package com.xtc.imageviewer.data
 
 import android.content.ContentResolver
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
-import java.io.FileInputStream
 
 data class SafFileInfo(
     val uri: Uri,
@@ -59,14 +59,14 @@ object SafLibrary {
                 }
                 if (!name.endsWith(".xtcimg", ignoreCase = true)) continue
                 val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                    out.add(
-                        SafFileInfo(
-                            uri = docUri,
-                            name = name,
-                            size = if (cursor.isNull(sizeIdx)) -1L else cursor.getLong(sizeIdx),
-                            lastModified = if (cursor.isNull(modIdx)) 0L else cursor.getLong(modIdx),
-                        )
+                out.add(
+                    SafFileInfo(
+                        uri = docUri,
+                        name = name,
+                        size = if (cursor.isNull(sizeIdx)) -1L else cursor.getLong(sizeIdx),
+                        lastModified = if (cursor.isNull(modIdx)) 0L else cursor.getLong(modIdx),
                     )
+                )
                 }
             }
         } catch (e: Exception) {
@@ -131,24 +131,17 @@ object SafLibrary {
     fun openSource(resolver: ContentResolver, uri: Uri): XtcimgSource {
         val pfd = resolver.openFileDescriptor(uri, "r")
         if (pfd != null) {
+            // The stream owns the descriptor: closing the zip closes
+            // both, and the zip keeps it from being garbage-collected.
+            val stream = ParcelFileDescriptor.AutoCloseInputStream(pfd)
             try {
-                // Dup the descriptor so the channel owns its own fd;
-                // closing the zip closes the dup, pfd closes the orig.
-                val dup = pfd.dup()
-                try {
-                    val channel = FileInputStream(dup.fileDescriptor).channel
-                    val zip = SeekableXtcimgZip(channel)
-                    // Force central-directory parse now: non-seekable
-                    // pipes fail here and fall back to streaming below.
-                    zip.entries
-                    pfd.close()
-                    return zip
-                } catch (e: Exception) {
-                    runCatching { dup.close() }
-                    throw e
-                }
+                val zip = SeekableXtcimgZip(stream.channel, owner = stream)
+                // Force central-directory parse now: non-seekable
+                // pipes fail here and fall back to streaming below.
+                zip.entries
+                return zip
             } catch (e: Exception) {
-                runCatching { pfd.close() }
+                runCatching { stream.close() }
                 // fall through to streaming
             }
         }

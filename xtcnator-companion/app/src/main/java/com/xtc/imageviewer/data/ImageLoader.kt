@@ -8,10 +8,17 @@ import android.graphics.RectF
 import android.net.Uri
 import android.os.Build
 import android.util.LruCache
+import androidx.annotation.RequiresApi
 import com.caverock.androidsvg.SVG
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
+import java.io.Closeable
+import java.nio.ByteBuffer
+
+/** Includes size and mtime so a re-exported bundle is not served stale. */
+internal fun imageCacheKey(uri: String, size: Long, lastModified: Long, file: String, maxDim: Int): String =
+    "$uri:$size:$lastModified#$file@$maxDim"
 
 /**
  * Decodes bundle images (JPEG/PNG/WebP/GIF/BMP via BitmapFactory /
@@ -27,30 +34,47 @@ object ImageLoader {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
 
-    private fun cacheKey(uri: Uri, file: String, maxDim: Int): String = "$uri#$file@$maxDim"
-
     /**
      * Load (and cache) the bitmap for one manifest image, sampled so
-     * its longest side is at most `maxDim` px.
+     * its longest side is at most `maxDim` px. Null when the image
+     * cannot be read or decoded (file deleted, replaced, too large...).
      */
     suspend fun load(
         resolver: ContentResolver,
-        bookUri: Uri,
+        book: IndexedBook,
         file: String,
         maxDim: Int = 2048,
     ): Bitmap? {
-        val key = cacheKey(bookUri, file, maxDim)
+        val key = imageCacheKey(book.uri, book.size, book.lastModified, file, maxDim)
         cache.get(key)?.let { return it }
         val bitmap = withContext(Dispatchers.IO) {
-            val source = SafLibrary.openSource(resolver, bookUri)
-            val bytes = when (source) {
-                is SeekableXtcimgZip -> source.use { it.readEntry(file, MAX_ENTRY_BYTES) }
-                else -> source.readEntry(file, MAX_ENTRY_BYTES)
+            try {
+                val source = SafLibrary.openSource(resolver, Uri.parse(book.uri))
+                val bytes = try {
+                    source.readEntry(file, MAX_ENTRY_BYTES)
+                } finally {
+                    (source as? Closeable)?.close()
+                }
+                bytes?.let { decodeBytes(it, file, maxDim) }?.let(::onWhite)
+            } catch (e: Exception) {
+                null
+            } catch (e: OutOfMemoryError) {
+                null
             }
-            bytes?.let { decodeBytes(it, file, maxDim) }
         }
         if (bitmap != null) cache.put(key, bitmap)
         return bitmap
+    }
+
+    /** Book art assumes white paper: black line art would vanish on the black UI. */
+    private fun onWhite(bitmap: Bitmap): Bitmap {
+        if (!bitmap.hasAlpha()) return bitmap
+        val out = Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        canvas.drawColor(android.graphics.Color.WHITE)
+        canvas.drawBitmap(bitmap, 0f, 0f, null)
+        bitmap.recycle()
+        return out
     }
 
     internal fun decodeBytes(bytes: ByteArray, fileName: String, maxDim: Int): Bitmap? {
@@ -84,7 +108,7 @@ object ImageLoader {
             val h = (docH * scale).toInt().coerceAtLeast(1)
             val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bitmap)
-            canvas.drawColor(android.graphics.Color.BLACK)
+            canvas.drawColor(android.graphics.Color.WHITE)
             svg.renderToCanvas(canvas, RectF(0f, 0f, w.toFloat(), h.toFloat()))
             bitmap
         } catch (e: Exception) {
@@ -92,9 +116,11 @@ object ImageLoader {
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.P)
     private fun decodeWithImageDecoder(bytes: ByteArray, maxDim: Int): Bitmap? {
         return try {
-            val source = android.graphics.ImageDecoder.createSource(bytes)
+            // The ByteArray overload of createSource only exists from API 31.
+            val source = android.graphics.ImageDecoder.createSource(ByteBuffer.wrap(bytes))
             android.graphics.ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
                 val (sw, sh) = info.size.width to info.size.height
                 val longest = maxOf(sw, sh)

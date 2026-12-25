@@ -40,6 +40,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -59,7 +60,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,13 +73,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.xtc.imageviewer.data.IndexedBook
+import com.xtc.imageviewer.data.LibraryIndexLogic
+import com.xtc.imageviewer.data.ScanResolution
 import com.xtc.imageviewer.scan.BarcodeAnalyzer
 import com.xtc.imageviewer.scan.CodeDetection
 import com.xtc.imageviewer.scan.ScannedPayload
-import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.math.hypot
+
+private data class PendingChoice(val raw: String, val imageId: Int, val books: List<IndexedBook>)
 
 internal fun clampZoomRatio(value: Float, min: Float, max: Float): Float =
     value.coerceIn(min.coerceAtLeast(0.1f), max.coerceAtLeast(min))
@@ -91,11 +94,11 @@ fun ScannerScreen(
     onOpenLibrary: () -> Unit,
     onPickFolder: () -> Unit,
     onOpenImage: (IndexedBook, Int) -> Unit,
+    onReindex: () -> Unit,
 ) {
     val context = LocalContext.current
     val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val scope = rememberCoroutineScope()
 
     var hasPermission by remember {
         mutableStateOf(
@@ -141,8 +144,10 @@ fun ScannerScreen(
     var lastDetections by remember { mutableStateOf<List<CodeDetection>>(emptyList()) }
     var frameWidth by remember { mutableIntStateOf(0) }
     var frameHeight by remember { mutableIntStateOf(0) }
-    var unknownBookId by remember { mutableStateOf<String?>(null) }
-    var lastUnknownShownAt by remember { mutableLongStateOf(0L) }
+    var scanProblem by remember { mutableStateOf<String?>(null) }
+    var lastProblemShownAt by remember { mutableLongStateOf(0L) }
+    var choice by remember { mutableStateOf<PendingChoice?>(null) }
+    var dismissedChoice by remember { mutableStateOf<Pair<String, Long>?>(null) }
 
     fun setZoom(value: Float) {
         val zs = zoomState
@@ -161,6 +166,14 @@ fun ScannerScreen(
         view.performHapticFeedback(constant)
     }
 
+    fun showProblem(message: String) {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastProblemShownAt >= 2_000L) {
+            lastProblemShownAt = now
+            scanProblem = message
+        }
+    }
+
     val analyzer = remember {
         BarcodeAnalyzer(
             onDetections = { detections, w, h, latency ->
@@ -172,17 +185,28 @@ fun ScannerScreen(
             onCode = { parsed: ScannedPayload, latency ->
                 lastPayload = parsed.raw
                 lastLatencyMs = latency
-                val book = state.byBookId[parsed.bookId]
-                if (book != null) {
-                    if (!state.inCooldown(parsed.raw)) {
-                        fireHaptic()
-                        onOpenImage(book, parsed.imageId)
-                    }
-                } else {
-                    val now = SystemClock.uptimeMillis()
-                    if (now - lastUnknownShownAt >= 2_000L) {
-                        lastUnknownShownAt = now
-                        unknownBookId = parsed.bookId
+                val dismissed = dismissedChoice?.let { (raw, at) ->
+                    raw == parsed.raw && SystemClock.uptimeMillis() - at < 5_000L
+                } == true
+                if (choice == null && !dismissed) {
+                    val found = LibraryIndexLogic.resolveScan(
+                        state.books, parsed.bookId, parsed.imageId
+                    )
+                    when (found) {
+                        is ScanResolution.Open -> if (!state.inCooldown(parsed.raw)) {
+                            fireHaptic()
+                            onOpenImage(found.book, parsed.imageId)
+                        }
+                        is ScanResolution.Choose -> if (!state.inCooldown(parsed.raw)) {
+                            fireHaptic()
+                            choice = PendingChoice(parsed.raw, parsed.imageId, found.books)
+                        }
+                        is ScanResolution.MissingImage -> showProblem(
+                            "IMG ${parsed.imageId} not in " +
+                                (found.book.title ?: found.book.fileName)
+                        )
+                        ScanResolution.UnknownBook ->
+                            showProblem("Book ${parsed.bookId} not in library")
                     }
                 }
             },
@@ -199,9 +223,14 @@ fun ScannerScreen(
 
     DisposableEffect(hasPermission) {
         var provider: ProcessCameraProvider? = null
+        var disposed = false
+        // The previous run of this effect (before permission) paused it.
+        analyzer.paused = false
         if (hasPermission) {
             val future = ProcessCameraProvider.getInstance(context)
             future.addListener({
+                // Left the screen before the provider was ready.
+                if (disposed) return@addListener
                 try {
                     val processProvider = future.get()
                     provider = processProvider
@@ -237,6 +266,7 @@ fun ScannerScreen(
             }, ContextCompat.getMainExecutor(context))
         }
         onDispose {
+            disposed = true
             analyzer.paused = true
             provider?.unbindAll()
             camera = null
@@ -299,18 +329,48 @@ fun ScannerScreen(
     }
 
     DisposableEffect(Unit) {
-        onDispose { analysisExecutor.shutdown() }
+        onDispose {
+            analyzer.close()
+            analysisExecutor.shutdown()
+        }
     }
 
     LaunchedEffect(camera, torchEnabled) {
         camera?.cameraControl?.enableTorch(torchEnabled)
     }
 
-    LaunchedEffect(unknownBookId) {
-        if (unknownBookId != null) {
+    LaunchedEffect(scanProblem) {
+        if (scanProblem != null) {
             kotlinx.coroutines.delay(4_000L)
-            unknownBookId = null
+            scanProblem = null
         }
+    }
+
+    choice?.let { pending ->
+        val dismiss = {
+            dismissedChoice = pending.raw to SystemClock.uptimeMillis()
+            choice = null
+        }
+        AlertDialog(
+            onDismissRequest = dismiss,
+            title = { Text("Which book?") },
+            text = {
+                Column {
+                    pending.books.forEach { book ->
+                        TextButton(onClick = {
+                            choice = null
+                            onOpenImage(book, pending.imageId)
+                        }) {
+                            Text(
+                                listOfNotNull(book.title ?: book.fileName, book.author)
+                                    .joinToString(" — ")
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = dismiss) { Text("Cancel") } },
+        )
     }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -323,17 +383,22 @@ fun ScannerScreen(
             // Debug bounding boxes (approximate preview-space mapping).
             if (debugOverlay && frameWidth > 0) {
                 Canvas(Modifier.fillMaxSize()) {
-                    val sx = size.width / frameWidth.toFloat()
-                    val sy = size.height / frameHeight.toFloat()
+                    // Same crop as the preview's FILL_CENTER.
+                    val scale = maxOf(
+                        size.width / frameWidth.toFloat(),
+                        size.height / frameHeight.toFloat(),
+                    )
+                    val dx = (size.width - frameWidth * scale) / 2f
+                    val dy = (size.height - frameHeight * scale) / 2f
                     for (det in lastDetections) {
                         val half = 60f
                         drawRect(
                             color = Color.White,
                             topLeft = Offset(
-                                (det.centerX - half) * sx,
-                                (det.centerY - half) * sy,
+                                (det.centerX - half) * scale + dx,
+                                (det.centerY - half) * scale + dy,
                             ),
-                            size = UiSize(half * 2 * sx, half * 2 * sy),
+                            size = UiSize(half * 2 * scale, half * 2 * scale),
                             style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2f),
                         )
                     }
@@ -422,23 +487,27 @@ fun ScannerScreen(
             }
         }
 
-        // Unknown-book pill (debounced at the analyzer callback).
+        // Unknown-book / missing-image pill (debounced by showProblem).
         AnimatedVisibility(
-            visible = unknownBookId != null,
+            visible = scanProblem != null,
             modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 116.dp),
         ) {
-            val bookId = unknownBookId
+            val problem = scanProblem
             Surface(color = Color(0xFF222222), shape = RoundedCornerShape(24.dp)) {
                 Row(
                     Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Book $bookId not in library", color = Color.White)
+                    Text(
+                        problem.orEmpty(),
+                        color = Color.White,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
                     TextButton(onClick = {
-                        unknownBookId = null
-                        scope.launch { state.reindex() }
+                        scanProblem = null
+                        onReindex()
                     }) { Text("Re-index") }
-                    TextButton(onClick = { unknownBookId = null }) { Text("Dismiss") }
+                    TextButton(onClick = { scanProblem = null }) { Text("Dismiss") }
                 }
             }
         }

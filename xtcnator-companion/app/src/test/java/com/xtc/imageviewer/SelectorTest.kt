@@ -2,6 +2,7 @@ package com.xtc.imageviewer
 
 import com.xtc.imageviewer.scan.CodeDetection
 import com.xtc.imageviewer.scan.CodeSelector
+import com.xtc.imageviewer.scan.uprightFrameSize
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -27,6 +28,13 @@ class SelectorTest {
         // Both 20px-equidistant horizontally from center 520: larger wins.
         val picked = CodeSelector.selectClosestToCenter(detections, 520f, 360f)
         assertEquals("2222220002", picked?.payload)
+    }
+
+    @Test
+    fun uprightFrameSizeFollowsSensorRotation() {
+        assertEquals(720 to 1280, uprightFrameSize(1280, 720, 90))
+        assertEquals(720 to 1280, uprightFrameSize(1280, 720, 270))
+        assertEquals(1280 to 720, uprightFrameSize(1280, 720, 180))
     }
 
     @Test

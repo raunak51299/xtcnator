@@ -1,5 +1,6 @@
 package com.xtc.imageviewer.ui
 
+import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -7,21 +8,27 @@ import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
 import com.xtc.imageviewer.data.IndexedBook
 import com.xtc.imageviewer.data.LibraryIndexLogic
 import com.xtc.imageviewer.data.LibraryIndexStore
 import com.xtc.imageviewer.data.ManifestParser
+import com.xtc.imageviewer.data.SafFileInfo
 import com.xtc.imageviewer.data.SafLibrary
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.Closeable
 
@@ -42,9 +49,18 @@ class XtcAppState(context: Context) {
         prefs.getString("tree_uri", null)?.let { Uri.parse(it) }
     )
     var books: List<IndexedBook> by mutableStateOf(emptyList())
-    var byBookId: Map<String, IndexedBook> by mutableStateOf(emptyMap())
     var indexing: Boolean by mutableStateOf(false)
     var lastError: String? by mutableStateOf(null)
+
+    // Only touched on the main thread.
+    private var folderBooks: List<IndexedBook> = emptyList()
+    private val oneOffBooks = LinkedHashMap<String, IndexedBook>()
+    private var indexGeneration = 0
+    private val indexMutex = Mutex()
+
+    private fun publish() {
+        books = LibraryIndexLogic.merge(folderBooks, oneOffBooks.values)
+    }
 
     /** Last code that opened the viewer (raw payload -> uptime ms). */
     var lastOpenedCode: Pair<String, Long>? by mutableStateOf(null)
@@ -64,28 +80,38 @@ class XtcAppState(context: Context) {
         return code == raw && SystemClock.uptimeMillis() - at < 800L
     }
 
+    /** Scans run one at a time and only the latest request is applied. */
     suspend fun reindex() {
-        val tree = treeUri ?: return
+        val generation = ++indexGeneration
         indexing = true
         lastError = null
         try {
-            val marked = withContext(Dispatchers.IO) { buildIndex(tree) }
-            books = marked
-            byBookId = LibraryIndexLogic.winnersByBookId(marked)
+            indexMutex.withLock {
+                val tree = treeUri
+                if (tree == null || generation != indexGeneration) return
+                val found = withContext(Dispatchers.IO) { buildIndex(tree) }
+                if (generation == indexGeneration) {
+                    folderBooks = found
+                    publish()
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            lastError = e.message ?: "indexing failed"
+            if (generation == indexGeneration) lastError = e.message ?: "indexing failed"
         } finally {
-            indexing = false
+            if (generation == indexGeneration) indexing = false
         }
     }
 
-    /** Index one file opened externally (VIEW intent / picker). */
+    /** Index one file opened externally (VIEW intent); null when unreadable. */
     suspend fun addSingleFile(uri: Uri): IndexedBook? {
         // I/O only on Dispatchers.IO; state merge back on the caller's
         // (main) dispatcher so Compose snapshot writes stay on-main.
         val loaded = withContext(Dispatchers.IO) {
             val resolver = appContext.contentResolver
-            val info = SafLibrary.queryInfo(resolver, uri) ?: return@withContext null
+            val info = SafLibrary.queryInfo(resolver, uri)
+                ?: SafFileInfo(uri, uri.lastPathSegment ?: "unknown.xtcimg", -1L, 0L)
             val (manifest, _) = readManifestFrom(uri) ?: return@withContext null
             info to manifest
         } ?: return null
@@ -100,10 +126,9 @@ class XtcAppState(context: Context) {
             lastModified = info.lastModified,
             manifest = manifest,
         )
-        val merged = LibraryIndexLogic.markDuplicates(books.filter { it.uri != uri.toString() } + book)
-        books = merged
-        byBookId = LibraryIndexLogic.winnersByBookId(merged)
-        return merged.firstOrNull { it.uri == uri.toString() }
+        oneOffBooks[book.uri] = book
+        publish()
+        return books.firstOrNull { it.uri == book.uri }
     }
 
     private fun buildIndex(tree: Uri): List<com.xtc.imageviewer.data.IndexedBook> {
@@ -168,31 +193,67 @@ class XtcAppState(context: Context) {
             )
         }
         store.save(entries)
-        return LibraryIndexLogic.markDuplicates(books)
+        return books
     }
 
     /** (parsed manifest, raw manifest text) or null when unreadable. */
     private fun readManifestFrom(uri: Uri): Pair<com.xtc.imageviewer.data.Manifest, String>? {
-        val resolver = appContext.contentResolver
-        val source = SafLibrary.openSource(resolver, uri)
         return try {
-            val bytes = source.readEntry("manifest.json", SafLibrary.MAX_MANIFEST_BYTES)
-                ?: return null
-            ManifestParser.parse(bytes) to bytes.decodeToString()
+            val source = SafLibrary.openSource(appContext.contentResolver, uri)
+            try {
+                source.readEntry("manifest.json", SafLibrary.MAX_MANIFEST_BYTES)
+                    ?.let { ManifestParser.parse(it) to it.decodeToString() }
+            } finally {
+                (source as? Closeable)?.close()
+            }
         } catch (e: Exception) {
             null
-        } finally {
-            (source as? Closeable)?.close()
+        }
+    }
+}
+
+/** Keeps the library and the current screen across rotation. */
+class XtcViewModel(application: Application) : AndroidViewModel(application) {
+    val state = XtcAppState(application)
+    var screen: Screen by mutableStateOf(Screen.Scanner)
+    var openError: String? by mutableStateOf(null)
+    private var handledIntent: Uri? = null
+
+    init {
+        reindex()
+    }
+
+    fun reindex() {
+        viewModelScope.launch { state.reindex() }
+    }
+
+    fun changeFolder(uri: Uri) {
+        state.persistTree(uri)
+        reindex()
+    }
+
+    /** Open a VIEW intent's file once, not again on every activity recreation. */
+    fun openExternal(uri: Uri) {
+        if (uri == handledIntent) return
+        handledIntent = uri
+        viewModelScope.launch {
+            val book = state.addSingleFile(uri)
+            val first = book?.manifest?.images?.minByOrNull { it.id }
+            when {
+                book == null -> openError =
+                    "This file couldn't be opened. It isn't a readable .xtcimg bundle."
+                first == null -> openError = "This bundle has no images."
+                else -> screen = Screen.Viewer(book, first.id)
+            }
         }
     }
 }
 
 @Composable
-fun XtcApp(intentUri: Uri?) {
+fun XtcApp(viewModel: XtcViewModel) {
     val context = LocalContext.current
-    val state = remember { XtcAppState(context) }
-    val scope = rememberCoroutineScope()
-    var screen: Screen by remember { mutableStateOf(Screen.Scanner) }
+    val state = viewModel.state
+    var screen by viewModel::screen
 
     val folderLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -206,22 +267,18 @@ fun XtcApp(intentUri: Uri?) {
                 // Provider refused persistence; the grant still lasts
                 // for this session and the user can re-pick.
             }
-            state.persistTree(uri)
-            scope.launch { state.reindex() }
+            viewModel.changeFolder(uri)
         }
     }
 
-    LaunchedEffect(Unit) {
-        if (state.treeUri != null) state.reindex()
-    }
-    LaunchedEffect(intentUri) {
-        if (intentUri != null) {
-            val book = state.addSingleFile(intentUri)
-            val first = book?.manifest?.images?.minByOrNull { it.id }
-            if (book != null && first != null) {
-                screen = Screen.Viewer(book, first.id)
-            }
-        }
+    viewModel.openError?.let { message ->
+        AlertDialog(
+            onDismissRequest = { viewModel.openError = null },
+            confirmButton = {
+                TextButton(onClick = { viewModel.openError = null }) { Text("OK") }
+            },
+            text = { Text(message) },
+        )
     }
 
     when (val current = screen) {
@@ -235,9 +292,11 @@ fun XtcApp(intentUri: Uri?) {
                 )
                 screen = Screen.Viewer(book, imageId)
             },
+            onReindex = viewModel::reindex,
         )
         is Screen.Library -> LibraryScreen(
             state = state,
+            onReindex = viewModel::reindex,
             onBack = { screen = Screen.Scanner },
             onChangeFolder = { folderLauncher.launch(null) },
             onOpenBook = { book -> screen = Screen.Gallery(book, fromLibrary = true) },

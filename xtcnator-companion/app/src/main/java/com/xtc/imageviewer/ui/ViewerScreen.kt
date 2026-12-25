@@ -1,6 +1,5 @@
 package com.xtc.imageviewer.ui
 
-import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -29,7 +28,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -43,8 +41,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.core.net.toUri
 import com.xtc.imageviewer.data.ImageLoader
 import com.xtc.imageviewer.data.IndexedBook
 
@@ -107,7 +105,7 @@ fun ViewerScreen(
     LaunchedEffect(pagerState.currentPage, book.uri) {
         for (delta in listOf(-1, 1)) {
             val neighbor = images.getOrNull(pagerState.currentPage + delta) ?: continue
-            ImageLoader.load(resolver, book.uri.toUri(), neighbor.file)
+            ImageLoader.load(resolver, book, neighbor.file)
         }
     }
 
@@ -118,14 +116,8 @@ fun ViewerScreen(
             modifier = Modifier.fillMaxSize(),
         ) { page ->
             val entry = images[page]
-            val bitmap by produceState<Bitmap?>(
-                initialValue = null,
-                key1 = book.uri,
-                key2 = entry.id,
-            ) {
-                value = ImageLoader.load(resolver, book.uri.toUri(), entry.file)
-            }
-            val bmp = bitmap
+            val image by rememberBookImage(book, entry.file)
+            val bmp = (image as? BookImage.Ready)?.bitmap
             if (bmp != null) {
                 // Zoom/pan/tap state is per displayed image; pages other
                 // than current render at identity (transform applies to
@@ -216,8 +208,25 @@ fun ViewerScreen(
                         ),
                 )
             } else {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("Loading…", color = Color.White)
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectTapGestures(onTap = { hudVisible = !hudVisible })
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        if (image is BookImage.Failed) {
+                            "Couldn't load this image. The file may have been moved " +
+                                "or changed — try Refresh in the Library."
+                        } else {
+                            "Loading…"
+                        },
+                        color = Color.White,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(24.dp),
+                    )
                 }
             }
         }

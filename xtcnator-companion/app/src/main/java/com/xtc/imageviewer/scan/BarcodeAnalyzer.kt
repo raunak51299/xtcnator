@@ -34,6 +34,13 @@ class BarcodeAnalyzer(
     @Volatile
     var paused: Boolean = false
 
+    /** Release the native ML Kit detector; the analyzer is unusable afterwards. */
+    fun close() {
+        paused = true
+        scanner.close()
+    }
+
+    @androidx.annotation.OptIn(androidx.camera.core.ExperimentalGetImage::class)
     override fun analyze(imageProxy: ImageProxy) {
         val started = SystemClock.elapsedRealtime()
         val mediaImage = imageProxy.image
@@ -41,9 +48,13 @@ class BarcodeAnalyzer(
             imageProxy.close()
             return
         }
-        val input = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
+        val rotation = imageProxy.imageInfo.rotationDegrees
+        val (frameWidth, frameHeight) =
+            uprightFrameSize(imageProxy.width, imageProxy.height, rotation)
+        val input = InputImage.fromMediaImage(mediaImage, rotation)
         scanner.process(input)
             .addOnSuccessListener { barcodes ->
+                if (paused) return@addOnSuccessListener
                 val detections = barcodes.mapNotNull { barcode ->
                     val raw = barcode.rawValue ?: return@mapNotNull null
                     val box = barcode.boundingBox ?: return@mapNotNull null
@@ -55,11 +66,11 @@ class BarcodeAnalyzer(
                     )
                 }
                 val latency = SystemClock.elapsedRealtime() - started
-                onDetections(detections, imageProxy.width, imageProxy.height, latency)
+                onDetections(detections, frameWidth, frameHeight, latency)
                 val best = CodeSelector.selectClosestToCenter(
                     detections.filter { PayloadParser.parse(it.payload) != null },
-                    frameCenterX = imageProxy.width / 2f,
-                    frameCenterY = imageProxy.height / 2f,
+                    frameCenterX = frameWidth / 2f,
+                    frameCenterY = frameHeight / 2f,
                 )
                 if (best != null) {
                     PayloadParser.parse(best.payload)?.let { parsed ->

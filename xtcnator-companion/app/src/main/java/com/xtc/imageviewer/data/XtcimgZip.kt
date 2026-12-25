@@ -45,6 +45,8 @@ interface XtcimgSource {
 class SeekableXtcimgZip(
     private val channel: FileChannel,
     private val closeChannel: Boolean = true,
+    /** What [close] releases; pass the object owning the file descriptor. */
+    private val owner: Closeable = channel,
 ) : XtcimgSource, Closeable {
 
     val entries: List<ZipEntryInfo> by lazy { parseCentralDirectory() }
@@ -75,7 +77,7 @@ class SeekableXtcimgZip(
     }
 
     override fun close() {
-        if (closeChannel) channel.close()
+        if (closeChannel) owner.close()
     }
 
     private fun inflate(compressed: ByteArray, expectedSize: Long, maxBytes: Long, name: String): ByteArray {
