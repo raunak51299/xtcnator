@@ -7,7 +7,7 @@ Local desktop converter: **EPUB → XTC / XTCH** for Xteink e-readers (X4, X3) m
 ## Run
 
 - Ready-to-run portable build: `dist\xtcnator-win64\xtcnator.exe` (DLLs bundled alongside — just double-click).
-- Or from source: `cargo run --release` (needs MSYS2 `C:\msys64\mingw64\bin` on `PATH`, see Build).
+- Or from source: `cargo run --release` (needs MSYS2 `C:\msys64\ucrt64\bin` on `PATH`, see Build).
 
 ## Features
 
@@ -21,9 +21,9 @@ Local desktop converter: **EPUB → XTC / XTCH** for Xteink e-readers (X4, X3) m
 
 ## Build
 
-Prerequisites (Windows): [rustup](https://rustup.rs) with the GNU toolchain (`stable-x86_64-pc-windows-gnu`) and [MSYS2](https://www.msys2.org) MinGW64 packages for crengine (`freetype harfbuzz libpng libjpeg-turbo libwebp fribidi zstd libutf8proc libunibreak fontconfig zlib gcc cmake ninja`).
+Prerequisites (Windows): [rustup](https://rustup.rs) with the GNU toolchain (`stable-x86_64-pc-windows-gnu`) and [MSYS2](https://www.msys2.org) **UCRT64** packages for crengine (`mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,pkgconf,freetype,harfbuzz,libpng,libjpeg-turbo,libwebp,fribidi,zstd,libunibreak,fontconfig,zlib,libutf8proc}`). Set `MSYSTEM=UCRT64` in your MSYS2 shell before installing/building.
 
-Note (MSYS2 Dec 2026): the mingw64 repo no longer ships `mingw-w64-x86_64-libutf8proc` (ucrt64/clang64 only). Build utf8proc 2.9 from source into the mingw64 prefix instead (`cmake -DCMAKE_INSTALL_PREFIX=/mingw64 -DBUILD_SHARED_LIBS=ON` for the `libutf8proc.dll` the runtime bundles; `-DCMAKE_POLICY_VERSION_MINIMUM=3.5` with CMake ≥ 4), then remove `-DUTF8PROC_EXPORTS` from the installed `lib/libutf8proc.pc` Cflags.
+Note (MSYS2 Dec 2026): the `mingw64` repo is frozen — upstream stopped publishing new package builds there (`freetype`, `harfbuzz`, `libjpeg-turbo`, `libwebp`, `fribidi`, `libunibreak`, `fontconfig`, `libutf8proc` are now ucrt64/clang64-only and the remaining mingw64 packages are stale), so the build uses UCRT64. (Previously utf8proc had to be built from source for mingw64; the packaged ucrt64 `libutf8proc` replaces that step.)
 
 ```powershell
 git clone --recursive <this-repo>   # crengine-ng submodule: third_party/crengine-ng

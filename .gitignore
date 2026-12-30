@@ -1,5 +1,7 @@
 /target
 /build
+/build-crengine-ucrt
+/build-crengine-ucrt-install
 *.xtc
 *.xtch
 *.xtcz

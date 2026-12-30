@@ -7,7 +7,7 @@
 //! The dependency list is parsed from `lib/pkgconfig/crengine-ng.pc`
 //! (`Requires.private`, since `Libs.private` is empty), mapped from
 //! pkg-config names to `-l` names, ordered dependents-first, and extended
-//! with transitive MSYS2 mingw64 libraries that exist on disk.
+//! with transitive MSYS2 libraries that exist on disk.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -81,7 +81,7 @@ const EXTRA_LIBS: &[&str] = &[
 ];
 
 fn lib_exists(lib_dirs: &[PathBuf], lib: &str) -> bool {
-    // MSYS2 mingw64: lib<name>.a (static) and/or lib<name>.dll.a (import).
+    // MSYS2 (UCRT64): lib<name>.a (static) and/or lib<name>.dll.a (import).
     lib_dirs.iter().any(|d| {
         d.join(format!("lib{lib}.a")).exists() || d.join(format!("lib{lib}.dll.a")).exists()
     })
@@ -159,9 +159,9 @@ fn main() {
     // Candidate MSYS2 library dirs for the shared dependencies.
     let mut dep_lib_dirs: Vec<PathBuf> = Vec::new();
     for cand in [
-        std::env::var("MINGW64_LIB_DIR").ok(),
-        Some("C:/msys64/mingw64/lib".to_string()),
+        std::env::var("MINGW_LIB_DIR").ok(),
         Some("C:/msys64/ucrt64/lib".to_string()),
+        Some("C:/msys64/mingw64/lib".to_string()),
     ]
     .into_iter()
     .flatten()
@@ -172,8 +172,8 @@ fn main() {
         }
     }
 
-    // Compile wrapper.cpp (same mingw64 g++ the static lib was built with,
-    // when available, to avoid ucrt64/msvcrt ABI mixing).
+    // Compile wrapper.cpp (same UCRT64 g++ the static lib was built with,
+    // when available, to avoid mingw64/msvcrt ABI mixing).
     let mut build = cc::Build::new();
     build.cpp(true);
     build.std("c++17");
@@ -185,7 +185,7 @@ fn main() {
     build.define("NOMINMAX", None);
     build.define("_CRT_SECURE_NO_WARNINGS", None);
     build.define("LVLONG_FILE_SUPPORT", "1");
-    for cand in ["C:/msys64/mingw64/bin/g++.exe", "C:/msys64/ucrt64/bin/g++.exe"] {
+    for cand in ["C:/msys64/ucrt64/bin/g++.exe", "C:/msys64/mingw64/bin/g++.exe"] {
         if Path::new(cand).exists() {
             build.compiler(cand);
             break;

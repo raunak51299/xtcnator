@@ -28,12 +28,12 @@
 .EXAMPLE
     .\scripts\package-dist.ps1
 .EXAMPLE
-    .\scripts\package-dist.ps1 -Exe target\release\xtcnator.exe -DistDir dist\xtcnator-win64 -Msys2Bin C:\msys64\mingw64\bin
+    .\scripts\package-dist.ps1 -Exe target\release\xtcnator.exe -DistDir dist\xtcnator-win64 -Msys2Bin C:\msys64\ucrt64\bin
 #>
 param(
     [string]$Exe = "target\release\xtcnator.exe",
     [string]$DistDir = "dist\xtcnator-win64",
-    [string]$Msys2Bin = "C:\msys64\mingw64\bin"
+    [string]$Msys2Bin = "C:\msys64\ucrt64\bin"
 )
 
 $ErrorActionPreference = "Stop"
@@ -74,7 +74,7 @@ if (Test-Path -LiteralPath $ObjdumpInMsys2 -PathType Leaf) {
     if ($cmd) { $Objdump = $cmd.Source }
 }
 if (-not $Objdump) {
-    throw "objdump not found: not in '$Msys2Bin' and not on PATH. Install MSYS2 (mingw64) or pass -Msys2Bin pointing at its bin folder."
+    throw "objdump not found: not in '$Msys2Bin' and not on PATH. Install MSYS2 (UCRT64) or pass -Msys2Bin pointing at its bin folder."
 }
 Write-Host "Using objdump: $Objdump"
 

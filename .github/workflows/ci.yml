@@ -24,39 +24,33 @@ jobs:
           submodules: recursive
 
       # release: false keeps MSYS2 at C:\msys64, where build.rs looks for it.
+      # UCRT64, not MINGW64: MSYS2 froze the mingw64 repo in Dec 2026 and
+      # stopped publishing the libraries crengine needs there (freetype,
+      # harfbuzz, libjpeg, libwebp, fribidi, libunibreak, fontconfig are
+      # now ucrt64/clang64-only). libutf8proc is likewise packaged in
+      # ucrt64, so no from-source utf8proc build is needed anymore.
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           release: false
           update: true
           install: >-
             git
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-freetype
-            mingw-w64-x86_64-harfbuzz
-            mingw-w64-x86_64-libpng
-            mingw-w64-x86_64-libjpeg-turbo
-            mingw-w64-x86_64-libwebp
-            mingw-w64-x86_64-fribidi
-            mingw-w64-x86_64-zstd
-            mingw-w64-x86_64-libunibreak
-            mingw-w64-x86_64-fontconfig
-            mingw-w64-x86_64-zlib
-
-      # The mingw64 repo no longer ships utf8proc (see README, Build).
-      - name: Build utf8proc
-        shell: msys2 {0}
-        run: |
-          git clone --depth 1 --branch v2.9.0 https://github.com/JuliaStrings/utf8proc.git /tmp/utf8proc
-          cmake -S /tmp/utf8proc -B /tmp/utf8proc/build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_INSTALL_PREFIX=/mingw64
-          cmake --build /tmp/utf8proc/build
-          cmake --install /tmp/utf8proc/build
-          sed -i 's/ *-DUTF8PROC_EXPORTS//' /mingw64/lib/pkgconfig/libutf8proc.pc
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-freetype
+            mingw-w64-ucrt-x86_64-harfbuzz
+            mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-libjpeg-turbo
+            mingw-w64-ucrt-x86_64-libwebp
+            mingw-w64-ucrt-x86_64-fribidi
+            mingw-w64-ucrt-x86_64-zstd
+            mingw-w64-ucrt-x86_64-libunibreak
+            mingw-w64-ucrt-x86_64-fontconfig
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-libutf8proc
 
       - name: Build crengine-ng
         shell: msys2 {0}
@@ -66,7 +60,7 @@ jobs:
         run: |
           rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component clippy
           rustup default stable-x86_64-pc-windows-gnu
-          "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "C:\msys64\ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - uses: Swatinem/rust-cache@v2
 
