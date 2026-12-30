@@ -115,22 +115,13 @@ fun ScannerScreen(
 
     var camera by remember { mutableStateOf<Camera?>(null) }
     var zoomStateValue by remember { mutableStateOf<androidx.camera.core.ZoomState?>(null) }
-    var zoomRatio by remember { mutableFloatStateOf(1.8f) }
-    var initialZoomApplied by remember { mutableStateOf(false) }
-    LaunchedEffect(camera) { initialZoomApplied = false }
+    // Starts at 1x; the camera stays at its native zoom until the user
+    // moves the zoom pill/slider or taps.
+    var zoomRatio by remember { mutableFloatStateOf(1f) }
     DisposableEffect(camera) {
         val info = camera?.cameraInfo
         val observer = androidx.lifecycle.Observer<androidx.camera.core.ZoomState> { zs ->
             zoomStateValue = zs
-            // Apply the tuned 1.8x scan zoom only once the camera
-            // reports a real zoom range (value is often null/1x right
-            // after bindToLifecycle, which used to clamp us to 1.0x).
-            if (!initialZoomApplied && zs.maxZoomRatio > 1f) {
-                initialZoomApplied = true
-                val target = clampZoomRatio(1.8f, zs.minZoomRatio, zs.maxZoomRatio)
-                zoomRatio = target
-                camera?.cameraControl?.setZoomRatio(target)
-            }
         }
         info?.zoomState?.observe(lifecycleOwner, observer)
         onDispose { info?.zoomState?.removeObserver(observer) }
@@ -258,8 +249,8 @@ fun ScannerScreen(
                         analysis,
                     )
                     camera = cam
-                    // Initial 1.8x zoom is applied by the zoomState
-                    // observer above once a real range is reported.
+                    // No initial zoom: the camera opens at its native
+                    // 1x; the zoom pill/slider drives it from there.
                 } catch (e: Exception) {
                     // No camera / provider failure: library stays usable.
                 }
@@ -573,8 +564,9 @@ fun ScannerScreen(
                     Text("Zoom: ${"%.2f".format(zoomStateValue?.zoomRatio ?: zoomRatio)}x")
                     Spacer(Modifier.size(8.dp))
                     Text(
-                        "Tip: 3 px/module codes (~44px) need steady focus at 1.8x+; " +
-                            "4 px/module (~58px) is the reliable default on X4/X3.",
+                        "Tip: 3 px/module codes (~44px) need steady focus and a " +
+                            "bit of zoom; 4 px/module (~58px) is the reliable " +
+                            "default on X4/X3.",
                         style = MaterialTheme.typography.bodySmall,
                     )
                     Spacer(Modifier.size(16.dp))
